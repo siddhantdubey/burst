@@ -59,7 +59,7 @@ impl Recipe {
     }
 }
 
-pub fn output_digest(dir: &Path) -> Result<String> {
+fn output_digest(dir: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     let mut stack = vec![dir.to_owned()];
     while let Some(path) = stack.pop() {
@@ -84,9 +84,13 @@ pub fn output_digest(dir: &Path) -> Result<String> {
 
 pub fn reusable(dir: &Path) -> bool {
     fs::read_to_string(dir.join("exit")).is_ok_and(|s| s == "0")
-        && fs::read_to_string(dir.join("output.sha256")).is_ok_and(|expected| {
-            output_digest(&dir.join("out")).is_ok_and(|digest| digest == expected)
-        })
+        && if dir.join("artifacts.json").exists() {
+            crate::artifact::intact(dir)
+        } else {
+            fs::read_to_string(dir.join("output.sha256")).is_ok_and(|expected| {
+                output_digest(&dir.join("out")).is_ok_and(|digest| digest == expected)
+            })
+        }
 }
 
 pub fn next_attempt(run: &Path, index: usize, dir: &Path) -> Result<u32> {

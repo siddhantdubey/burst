@@ -1365,3 +1365,104 @@ fn cancellation_interrupts_a_hung_transfer_and_still_stops_the_sandbox() {
     assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\nstop\n");
     assert_eq!(call(p, &["budget", "status"], 0)["workers"], 0);
 }
+
+#[test]
+fn missing_expected_outputs_fail_the_canary_and_do_not_mask_failure_codes() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    let failed = call(
+        p,
+        &[
+            "map",
+            "--empty",
+            "--canary",
+            "-j",
+            "8",
+            "--expect",
+            "frame-{i}.png",
+            "--",
+            "true",
+        ],
+        65,
+    );
+    assert_eq!(failed["completed"], 1);
+    let logs = call(p, &["logs", failed["id"].as_str().unwrap()], 0);
+    assert!(logs["error"].as_str().unwrap().contains("frame-0.png"));
+    call(
+        p,
+        &["run", "--expect", "out", "--", "sh", "-c", "exit 33"],
+        33,
+    );
+    rejected(
+        p,
+        &["run", "--expect", "../a", "--", "true"],
+        "relative output",
+    );
+    rejected(
+        p,
+        &["run", "--expect", "/tmp/a", "--", "true"],
+        "relative output",
+    );
+}
+
+#[test]
+fn manifests_detect_same_size_edits_extra_files_and_links() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    let run = call(
+        p,
+        &[
+            "map",
+            "--empty",
+            "--expect",
+            "a/file {i}",
+            "--",
+            "sh",
+            "-ec",
+            r#"mkdir "$BURST_OUT/a"; printf value > "$BURST_OUT/a/file {i}""#,
+        ],
+        0,
+    );
+    let id = run["id"].as_str().unwrap();
+    let verify = |code| call(p, &["artifacts", id, "--verify"], code);
+    let summary = verify(0);
+    assert_eq!(summary["verified"], true);
+    assert_eq!(summary["count"], 2);
+    assert_eq!(summary["bytes"], 10);
+    let dir = Path::new(run["path"].as_str().unwrap()).join("0/out");
+    fs::write(dir.join("a/file 0"), "other").unwrap();
+    let corrupt = verify(1);
+    assert_eq!(corrupt["verified"], false);
+    assert_eq!(corrupt["errors"][0]["index"], 0);
+    assert_eq!(
+        call(p, &["artifacts", id, "1", "--verify"], 0)["verified"],
+        true
+    );
+    fs::write(dir.join("a/file 0"), "value").unwrap();
+    fs::write(dir.join("new"), "").unwrap();
+    verify(1);
+    fs::remove_file(dir.join("new")).unwrap();
+    symlink("a", dir.join("linked")).unwrap();
+    verify(1);
+    call(
+        p,
+        &["run", "--", "sh", "-ec", r#"ln -s / "$BURST_OUT/root""#],
+        65,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_empty_remote_result_can_fail_an_output_contract() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let result = report(
+        fake_boat(p)
+            .args(["run", "--empty", "--boat", "--expect", "data", "--", "true"])
+            .output()
+            .unwrap(),
+        65,
+    );
+    assert_eq!(result["failed"], 1);
+    assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\nstop\n");
+}

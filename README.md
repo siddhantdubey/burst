@@ -17,13 +17,14 @@ Use `burst skill install codex` or `burst skill install claude` for [agent integ
 
 `plan` previews [file-level parallelism](docs/planning.md) for pytest, Node tests and custom file patterns. `auto` runs the plan.
 
-`-j` sets the task count and `-w` limits parallel workers. Each task gets a zero-based `BURST_INDEX` and a `BURST_OUT` directory. Write files there to keep them alongside stdout, stderr and the exit code.
+`-j` sets the task count and `-w` limits parallel workers. Each task gets a zero-based `BURST_INDEX` and a `BURST_OUT` directory. Write regular files there to keep them alongside stdout, stderr and the exit code. `--expect report.json` fails with exit 65 if an otherwise successful task leaves that file out. Repeat the option for multiple files.
 
 ```sh
 burst files            # inspect inputs before uploading
 burst verify <id>      # compare current files with the captured snapshot
 burst status
 burst logs <id> 3      # tail task 3
+burst artifacts <id> --verify   # recheck recorded output contents
 burst collect <id>     # print the local results directory
 burst stop <id>        # request cancellation
 burst costs <id>       # reported Boat usage

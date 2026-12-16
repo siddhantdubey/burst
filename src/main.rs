@@ -1,3 +1,4 @@
+mod artifact;
 mod background;
 mod budget;
 mod history;
@@ -82,6 +83,13 @@ enum Action {
     },
     /// Request cancellation of a running batch
     Stop { id: String },
+    /// List collected files and optionally recheck their contents
+    Artifacts {
+        id: String,
+        index: Option<usize>,
+        #[arg(long)]
+        verify: bool,
+    },
     /// Print the directory containing per-task outputs
     Collect { id: String },
     /// Show reported Boat usage for a run
@@ -112,6 +120,10 @@ struct Job {
     /// Start with an empty workspace, without Git or uploads
     #[arg(long)]
     empty: bool,
+    /// Require this regular file under BURST_OUT on success. Repeat for multiple files.
+    #[arg(long,value_name="PATH",value_parser=artifact::validate)]
+    #[serde(default)]
+    expect: Vec<String>,
     /// Seconds allowed per task
     #[arg(long, default_value="900", value_parser=clap::value_parser!(u32).range(1..=86400))]
     timeout: u32,
@@ -167,6 +179,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
         nix::unistd::setsid()?;
     }
     match cli.command {
+        Artifacts { id, index, verify } => artifact::show(&home, &id, index, verify, cli.json),
         Plan(options) => plan::dispatch(&home, options, false, cli.json),
         Auto(options) => plan::dispatch(&home, options, true, cli.json),
         Budget(action) => budget::dispatch(&home, action, cli.json),

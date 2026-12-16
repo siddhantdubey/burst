@@ -1,4 +1,4 @@
-use crate::{Job, process, recovery, remote::Remote, store, workspace};
+use crate::{Job, artifact, process, recovery, remote::Remote, store, workspace};
 use anyhow::Result;
 use std::{
     fs,
@@ -59,10 +59,17 @@ impl Task<'_> {
         let last = first + u32::from(job.retries);
         loop {
             fs::create_dir_all(self.dir.join("out"))?;
-            let result = match remote {
+            let mut result = match remote {
                 Some(host) => host.task(self),
                 None => self.local(isolated, archive),
             };
+            if let Err(e) = artifact::record(self.dir, &job.expect, self.index)
+                && matches!(result, Ok(0))
+            {
+                fs::write(self.dir.join("error"), format!("{e:#}"))?;
+                eprintln!("task {}: {e:#}", self.index);
+                result = Ok(65);
+            }
             if let Err(e) = &result {
                 fs::write(self.dir.join("error"), format!("{e:#}"))?;
             }
@@ -72,10 +79,6 @@ impl Task<'_> {
                 Ok(code) => job.retry_on.contains(code),
                 Err(_) => job.retry_transport && remote.is_some(),
             };
-            if code == 0 && job.resumable {
-                let digest = recovery::output_digest(&self.dir.join("out"))?;
-                store::write(&self.dir.join("output.sha256"), digest)?;
-            }
             let meta = serde_json::json!({"attempt":self.attempt,"elapsed_ms":start.elapsed().as_millis(),"exit":code});
             store::save(&self.dir.join("result.json"), &meta)?;
             if !retry || self.attempt >= last || process::cancelled(self.run) {

@@ -14,7 +14,7 @@ use std::{
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct Fingerprint {
-    size: u64,
+    pub size: u64,
     mode: u32,
     #[serde(flatten)]
     digest: FileDigest,
@@ -115,45 +115,63 @@ fn capture(
 ) -> Result<Manifest> {
     let mut files = BTreeMap::new();
     for name in paths(home, untracked)? {
-        let file = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&name)
-            .with_context(|| format!("opening {name}"))?;
-        let before = file.metadata()?;
-        let size = before.len();
-        let mode = before.mode() & 0o777;
-        let mut input = Input {
-            file,
-            hash: blake3::Hasher::new(),
-            legacy: previous
-                .and_then(|m| m.files.get(&name))
-                .filter(|f| matches!(f.digest, FileDigest::Sha256(_)))
-                .map(|_| Sha256::new()),
-        };
-        if let Some(builder) = &mut archive {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(size);
-            header.set_mode(mode);
-            header.set_mtime(before.mtime().max(0) as u64);
-            builder.append_data(&mut header, &name, &mut input)?;
-        } else {
-            io::copy(&mut input, &mut io::sink())?;
-        }
-        let after = input.file.metadata()?;
-        ensure!(
-            (before.ctime(), before.ctime_nsec(), size)
-                == (after.ctime(), after.ctime_nsec(), after.len()),
-            "{name} changed while building the snapshot; try again"
-        );
-        let digest = match input.legacy {
-            Some(sha) => FileDigest::Sha256(format!("{:x}", sha.finalize())),
-            None => FileDigest::Blake3(input.hash.finalize().to_string()),
-        };
-        files.insert(name, Fingerprint { size, mode, digest });
+        let fingerprint = fingerprint(
+            Path::new(&name),
+            archive.as_deref_mut(),
+            previous.and_then(|m| m.files.get(&name)),
+        )?;
+        files.insert(name, fingerprint);
     }
     let digest = hash(&serde_json::to_vec(&files)?);
     Ok(Manifest { digest, files })
+}
+
+pub fn fingerprint(
+    path: &Path,
+    archive: Option<&mut tar::Builder<BufWriter<File>>>,
+    previous: Option<&Fingerprint>,
+) -> Result<Fingerprint> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let before = file.metadata()?;
+    ensure!(
+        before.is_file(),
+        "expected a regular file: {}",
+        path.display()
+    );
+    let size = before.len();
+    let mode = before.mode() & 0o777;
+    let mut input = Input {
+        file,
+        hash: blake3::Hasher::new(),
+        legacy: previous
+            .filter(|f| matches!(f.digest, FileDigest::Sha256(_)))
+            .map(|_| Sha256::new()),
+    };
+    if let Some(builder) = archive {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(size);
+        header.set_mode(mode);
+        header.set_mtime(before.mtime().max(0) as u64);
+        builder.append_data(&mut header, path, &mut input)?;
+    } else {
+        io::copy(&mut input, &mut io::sink())?;
+    }
+    let after = input.file.metadata()?;
+    ensure!(
+        (before.ctime(), before.ctime_nsec(), size)
+            == (after.ctime(), after.ctime_nsec(), after.len()),
+        "{} changed while reading it, try again",
+        path.display()
+    );
+    let digest = match input.legacy {
+        Some(sha) => FileDigest::Sha256(format!("{:x}", sha.finalize())),
+        None => FileDigest::Blake3(input.hash.finalize().to_string()),
+    };
+    Ok(Fingerprint { size, mode, digest })
 }
 
 pub fn hash(bytes: &[u8]) -> String {

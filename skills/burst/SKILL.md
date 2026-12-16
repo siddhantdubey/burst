@@ -18,7 +18,7 @@ Keep the run ID and use `--json` for machine-readable output. Check `burst --ver
 
 For a long job add `--detach`. Use `burst wait ID --timeout 30 --json` and check `state`. Exit 124 with a running state means the wait expired. The job continues. Use `burst stop ID` for cancellation.
 
-Read `burst status ID --json` for `failed_files`, `failed_indices`, `errors` and progress. Inspect the relevant failure with `burst logs ID INDEX --bytes 8192 --json`. `burst collect ID` prints the local tasks directory. Look in `INDEX/out/` for artifacts. Use `burst verify ID` before applying results to an edited checkout.
+Read `burst status ID --json` for `failed_files`, `failed_indices`, `errors` and progress. Inspect the relevant failure with `burst logs ID INDEX --bytes 8192 --json`. `burst collect ID` prints the local tasks directory. Use `--expect report.json` for required outputs. Check `burst artifacts ID --verify --json` and look in `INDEX/out/` for artifacts. Use `burst verify ID` before applying results to an edited checkout.
 
 Only retry repeatable work. `--retries 2` retries exit 75. A transport failure can leave the command running remotely. `--resumable` stores argv and the original source locally. Keep secrets out of arguments. `burst resume ID` reuses those inputs, so start a new run to test a fix.
 
