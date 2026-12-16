@@ -32,6 +32,13 @@ enum Action {
         #[command(flatten)]
         job: Job,
     },
+    /// Preview the files an isolated task would receive
+    Files {
+        #[arg(long)]
+        untracked: bool,
+    },
+    /// Check the current workspace against the inputs of a previous run
+    Verify { id: String },
     /// Show this user's recent runs, or details for one run
     Status { id: Option<String> },
     /// Read the tail of one task's stdout and stderr
@@ -105,6 +112,11 @@ fn dispatch(cli: Cli) -> Result<u8> {
     use Action::*;
     let home = store::home()?;
     match cli.command {
+        Files { untracked } => {
+            workspace::list(&home, untracked, cli.json)?;
+            Ok(0)
+        }
+        Verify { id } => workspace::verify(&home, &id, cli.json),
         Run(job) => run::execute(&home, job, None, 1, cli.json),
         Map { jobs, workers, job } => {
             let count = jobs.unwrap_or(workers).get();

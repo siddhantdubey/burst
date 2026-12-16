@@ -134,8 +134,8 @@ pub fn execute(
     ctrlc::set_handler(|| process::INTERRUPTED.store(true, Ordering::Relaxed))?;
     let start = Instant::now();
     let temp = store::private_temp()?;
-    let archive = if !job.empty && (map.is_some() || backend != "local") {
-        Some(workspace::snapshot(temp.path(), job.untracked)?)
+    let snapshot = if !job.empty && (map.is_some() || backend != "local") {
+        Some(workspace::snapshot(home, temp.path(), job.untracked)?)
     } else {
         None
     };
@@ -150,7 +150,14 @@ pub fn execute(
     lock.lock()?;
     let id = dir.file_name().unwrap().to_str().unwrap().to_string();
     let jobs = map.unwrap_or(1);
+    if let Some(input) = &snapshot {
+        store::save(&dir.join("input.json"), &input.manifest)?;
+        if job.untracked {
+            fs::write(dir.join("untracked"), "")?
+        }
+    }
     let mut summary = Summary {
+        input: snapshot.as_ref().map(|s| s.manifest.digest.clone()),
         id,
         backend: backend.into(),
         jobs,
@@ -166,7 +173,7 @@ pub fn execute(
     let batch = Batch {
         job: &job,
         run: &dir,
-        archive,
+        archive: snapshot.map(|s| s.archive),
         jobs,
         next: AtomicUsize::new(0),
         halted: AtomicBool::new(false),

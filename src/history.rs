@@ -11,6 +11,7 @@ use std::{
 pub struct Summary {
     pub id: String,
     pub backend: String,
+    pub input: Option<String>,
     pub jobs: usize,
     pub workers: usize,
     pub exit: Option<u8>,

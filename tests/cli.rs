@@ -385,3 +385,53 @@ fn fail_fast_leaves_pending_tasks_unstarted() {
     );
     assert_eq!(run["completed"], 3);
 }
+
+#[test]
+fn verify_tracks_contents_modes_deletions_and_exclusions() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = repo();
+    let p = root.path();
+    fs::write(p.join(".burstignore"), "extra\n.secret\n").unwrap();
+    fs::write(p.join(".secret"), "private").unwrap();
+    let files = report(burst(p).args(["files", "--untracked"]).output().unwrap(), 0);
+    assert_eq!(files["files"].as_object().unwrap().len(), 3);
+    assert!(files["files"].get(".secret").is_none());
+    let run = report(
+        burst(p)
+            .args([
+                "map",
+                "--untracked",
+                "--",
+                "sh",
+                "-c",
+                "test ! -e extra && test ! -e .secret",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let id = run["id"].as_str().unwrap();
+    assert_eq!(files["digest"], run["input"]);
+    let check = |code| report(burst(p).args(["verify", id]).output().unwrap(), code);
+    fs::write(p.join("extra"), "ignored change").unwrap();
+    assert_eq!(check(0)["matches"], true);
+    fs::set_permissions(p.join("input file"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(check(1)["changed"], serde_json::json!(["input file"]));
+    fs::remove_file(p.join("input file")).unwrap();
+    fs::write(p.join("new"), "added").unwrap();
+    assert_eq!(
+        check(1)["changed"],
+        serde_json::json!(["input file", "new"])
+    );
+}
+
+#[test]
+fn burst_state_is_excluded_from_project_snapshots() {
+    let root = repo();
+    let p = root.path();
+    fs::write(p.join(".gitignore"), "").unwrap();
+    let files = || report(burst(p).args(["files", "--untracked"]).output().unwrap(), 0);
+    let before = files();
+    report(burst(p).args(["run", "--", "true"]).output().unwrap(), 0);
+    assert_eq!(before, files());
+}
