@@ -1305,3 +1305,63 @@ fn changed_file_hashes_still_verify_legacy_snapshots() {
     fs::write(p.join("input file"), "Modified").unwrap();
     assert_eq!(call(p, &["verify", id], 1)["matches"], false);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn transport_loss_recovers_remote_exit_and_artifacts_without_reexecuting() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let counter = p.join("counter");
+    let result = report(
+        fake_boat(p)
+            .env("FAKE_DROP_AFTER_TASK", "1")
+            .env("FAKE_FETCH_FAILURE", "1")
+            .args([
+                "run",
+                "--boat",
+                "--empty",
+                "--",
+                "sh",
+                "-ec",
+                r#"echo done >> "$1"; echo report > "$BURST_OUT/data"; exit 42"#,
+                "sh",
+            ])
+            .arg(&counter)
+            .output()
+            .unwrap(),
+        42,
+    );
+    let dir = Path::new(result["path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(dir.join("0/out/data")).unwrap(),
+        "report\n"
+    );
+    assert!(p.join("failed").exists());
+    assert_eq!(fs::read_to_string(counter).unwrap(), "done\n");
+    assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\nstop\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cancellation_interrupts_a_hung_transfer_and_still_stops_the_sandbox() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let run = report(
+        fake_boat(p)
+            .env("FAKE_FETCH_STALL", "1")
+            .args(["run", "--detach", "--boat", "--empty", "--", "true"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let id = run["id"].as_str().unwrap();
+    let start = Instant::now();
+    while !p.join("stalled").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    }
+    call(p, &["stop", id], 0);
+    call(p, &["wait", id, "--timeout", "5"], 130);
+    assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\nstop\n");
+    assert_eq!(call(p, &["budget", "status"], 0)["workers"], 0);
+}

@@ -50,7 +50,12 @@ pub fn provision(from: Option<&str>, ttl: u64, ticket: &Ticket) -> Result<String
     if let Some(name) = from {
         cmd.arg("--from").arg(name);
     }
-    let events = checked(&mut cmd)?;
+    let events = checked(&mut cmd, 180, None).with_context(|| {
+        format!(
+            "launch outcome unknown, check boat list --label {}",
+            ticket.label()
+        )
+    })?;
     for line in events.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -60,7 +65,7 @@ pub fn provision(from: Option<&str>, ttl: u64, ticket: &Ticket) -> Result<String
         {
             ensure!(valid_host(id), "invalid sandbox ID");
             if let Err(e) = ticket.bind(id) {
-                checked(boat("stop").arg(id))
+                checked(boat("stop").arg(id), 60, None)
                     .with_context(|| format!("stop sandbox {id} manually"))?;
                 return Err(e);
             }
@@ -102,13 +107,13 @@ impl Remote {
     }
 
     pub fn initialize(&self) -> Result<()> {
-        checked(&mut self.exec(&format!("set -eu; command -v tar >/dev/null; command -v timeout >/dev/null; mkdir -m 700 {0}; mkdir -m 700 {0}/cache", self.root), 30))?;
+        checked(&mut self.exec(&format!("set -eu; command -v tar >/dev/null; command -v timeout >/dev/null; mkdir -m 700 {0}; mkdir -m 700 {0}/cache", self.root), 30),45,None)?;
         Ok(())
     }
 
     fn stop(&self) -> Result<Option<f64>> {
-        let usage = checked(boat("usage").args([&self.host, "--json"]));
-        checked(boat("stop").arg(&self.host))
+        let usage = checked(boat("usage").args([&self.host, "--json"]), 20, None);
+        checked(boat("stop").arg(&self.host), 60, None)
             .with_context(|| format!("stop sandbox {} manually", self.host))?;
         let cost = usage
             .ok()
@@ -132,7 +137,11 @@ impl Remote {
         if self.boat {
             self.stop()?;
         } else {
-            checked(&mut self.exec(&format!("rm -rf {}", self.root), 30))?;
+            checked(
+                &mut self.exec(&format!("rm -rf {}", self.root), 30),
+                45,
+                None,
+            )?;
             self.disconnect();
         }
         Ok(())
@@ -208,10 +217,16 @@ impl Remote {
 
     fn disconnect(&self) {
         if std::env::var_os("BURST_NO_MUX").is_none() {
-            let _ = Command::new("ssh")
-                .current_dir(&self.socket_dir)
-                .args(["-oControlPath=./burst-%C", "-O", "exit", &self.host])
-                .output();
+            let _ = checked(
+                Command::new("ssh").current_dir(&self.socket_dir).args([
+                    "-oControlPath=./burst-%C",
+                    "-O",
+                    "exit",
+                    &self.host,
+                ]),
+                5,
+                None,
+            );
         }
     }
 
@@ -261,8 +276,9 @@ impl Remote {
             "set -eu
 cd {root}
 {cache}
-mkdir work-{index}-{attempt} out-{index}-{attempt}
-export BURST_INDEX={index} BURST_ATTEMPT={attempt} BURST_OUT=\"$PWD/out-{index}-{attempt}\"
+mkdir work-{index}-{attempt} result-{index}-{attempt}
+mkdir result-{index}-{attempt}/out
+export BURST_INDEX={index} BURST_ATTEMPT={attempt} BURST_OUT=\"$PWD/result-{index}-{attempt}/out\"
 if {cached_source}; then
     cp -a ../source/. work-{index}-{attempt}/
 elif test -f source.tar; then
@@ -270,9 +286,9 @@ elif test -f source.tar; then
 fi
 code=0
 (cd work-{index}-{attempt} && timeout -k 3 {timeout} {args}) || code=$?
-tar -cf result-{index}-{attempt}.tar -C out-{index}-{attempt} .
-rm -rf work-{index}-{attempt} out-{index}-{attempt}
-exit \"$code\"",
+printf '%s' \"$code\" > result-{index}-{attempt}/exit
+tar -cf result-{index}-{attempt}.tar -C result-{index}-{attempt} out exit
+rm -rf work-{index}-{attempt} result-{index}-{attempt}",
             root = self.root,
             cached_source = self.cached_source,
             cache = if self.pooled {
@@ -294,11 +310,33 @@ exit \"$code\"",
         }
         let file = format!("result-{index}-{attempt}.tar");
         let archive = task.dir.join(&file);
-        checked(self.scp().arg(self.path(&file)).arg(&archive))
-            .with_context(|| format!("fetching results from {} after exit {code}", self.host))?;
-        workspace::unpack(&archive, &task.dir.join("out"))?;
+        let download = || {
+            checked(
+                self.scp().arg(self.path(&file)).arg(&archive),
+                600,
+                Some(task.run),
+            )
+        };
+        if let Err(first) = download() {
+            if process::cancelled(task.run) {
+                return Ok(130);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            download().with_context(|| {
+                format!(
+                    "fetching results from {} after exit {code}. First transfer failed: {first:#}",
+                    self.host
+                )
+            })?;
+        }
+        let staging = tempfile::tempdir_in(task.dir)?;
+        workspace::unpack(&archive, staging.path())?;
+        let result = fs::read_to_string(staging.path().join("exit"))?
+            .parse::<u8>()
+            .context("invalid remote exit status")?;
+        fs::rename(staging.path().join("out"), task.dir.join("out"))?;
         fs::remove_file(archive)?;
-        Ok(code)
+        Ok(result)
     }
 
     pub fn finish(&self, run: &Path, worker: usize, pass: usize) -> Result<()> {
@@ -311,7 +349,11 @@ exit \"$code\"",
             }
         } else {
             let result = if self.prepared {
-                checked(&mut self.exec(&format!("rm -rf {}", self.root), 30))
+                checked(
+                    &mut self.exec(&format!("rm -rf {}", self.root), 30),
+                    45,
+                    None,
+                )
             } else {
                 Ok(String::new())
             };

@@ -12,9 +12,25 @@ case "$1" in
     ;;
   exec)
     test "$5" = test-worker
+    if test -n "${FAKE_DROP_AFTER_TASK:-}" && printf '%s' "$6" | grep -q BURST_INDEX; then
+      sh -c "$(printf '%s' "$6" | tail -n +2)"
+      exit 255
+    fi
     exec sh -c "$(printf '%s' "$6" | tail -n +2)"
     ;;
   scp)
+    case "$2" in
+      test-worker:*)
+        if test -n "${FAKE_FETCH_FAILURE:-}" && test ! -f failed; then
+          touch failed
+          exit 255
+        fi
+        if test -n "${FAKE_FETCH_STALL:-}"; then
+          touch stalled
+          sleep 60
+        fi
+        ;;
+    esac
     cp "${2#test-worker:/home/user/}" "${3#test-worker:/home/user/}"
     ;;
   usage) echo '{"dollars":0.002}' ;;

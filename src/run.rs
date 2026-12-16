@@ -68,7 +68,8 @@ impl Batch<'_> {
         mut gate: Option<Sender<()>>,
     ) -> Result<u8> {
         if let Some(remote) = &mut remote
-            && let Some(report) = remote.prepare(self.snapshot, slot.map(|s| s.dir.as_path()))?
+            && let Some(report) =
+                remote.prepare(self.snapshot, slot.map(|s| s.dir.as_path()), self.run)?
         {
             self.transfers.lock().unwrap().push(report);
         }
@@ -245,9 +246,9 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
         .into_iter()
         .filter(|i| !recovery::reusable(&dir.join("tasks").join(i.to_string())))
         .collect::<Vec<_>>();
-    if pending.is_empty() && summary.exit == Some(0) {
+    if pending.is_empty() {
         show(&dir, json)?;
-        return Ok(0);
+        return Ok(summary.exit.unwrap_or(1));
     }
     summary.pass += 1;
     let allocation = allocate(home, &mut summary, pending.len())?;

@@ -224,6 +224,13 @@ pub fn unpack(archive: &Path, dir: &Path) -> Result<()> {
             kind.is_file() || kind.is_dir(),
             "only regular files and directories are supported"
         );
+        ensure!(
+            entry.path()?.components().all(|c| matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )),
+            "invalid archive path"
+        );
         ensure!(entry.unpack_in(dir)?, "invalid archive path");
     }
     Ok(())

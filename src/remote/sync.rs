@@ -81,12 +81,13 @@ impl Remote {
         &mut self,
         input: Option<&Snapshot>,
         slot: Option<&Path>,
+        run: &Path,
     ) -> Result<Option<Transfer>> {
         let mut init = format!("set -eu; mkdir -m 700 {0}; cd {0}", self.root);
         if self.pooled && input.is_some() {
             init.push_str("; if test -d ../source && test -f ../digest; then cat ../digest; fi");
         }
-        let marker = checked(&mut self.exec(&init, 30))?;
+        let marker = checked(&mut self.exec(&init, 30), 45, Some(run))?;
         self.prepared = true;
         let Some(input) = input else { return Ok(None) };
         let full = Transfer {
@@ -96,7 +97,7 @@ impl Remote {
             removed: 0,
         };
         let Some(dir) = slot else {
-            self.upload(&input.archive, "source.tar")?;
+            self.upload(&input.archive, "source.tar", run)?;
             return Ok(Some(full));
         };
         self.cached_source = true;
@@ -132,19 +133,21 @@ impl Remote {
         } else {
             (&input.archive, REPLACE)
         };
-        self.upload(file, "update.tar")?;
+        self.upload(file, "update.tar", run)?;
         // Clear the marker first. A failed apply always forces a complete refresh.
         let script = format!(
             "set -eu\ncd {}\nrm -f ../digest\n{apply}\nprintf '%s' {digest} > digest\nmv digest ../digest",
             self.root
         );
-        checked(&mut self.exec(&script, 300)).context("updating worker snapshot")?;
+        checked(&mut self.exec(&script, 300), 315, Some(run))
+            .context("updating worker snapshot")?;
         store::save(&manifest, &input.manifest)?;
         Ok(Some(transfer))
     }
 
-    fn upload(&self, path: &Path, name: &str) -> Result<()> {
-        checked(self.scp().arg(path).arg(self.path(name))).context("uploading workspace")?;
+    fn upload(&self, path: &Path, name: &str, run: &Path) -> Result<()> {
+        checked(self.scp().arg(path).arg(self.path(name)), 600, Some(run))
+            .context("uploading workspace")?;
         Ok(())
     }
 }
