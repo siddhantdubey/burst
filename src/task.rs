@@ -1,4 +1,4 @@
-use crate::{Job, process, remote::Remote, store, workspace};
+use crate::{Job, process, recovery, remote::Remote, store, workspace};
 use anyhow::Result;
 use std::{
     fs,
@@ -41,13 +41,6 @@ impl Task<'_> {
         )
     }
 
-    fn archive_attempt(&self) -> Result<()> {
-        let previous = self.run.join("attempts").join(self.index.to_string());
-        fs::create_dir_all(&previous)?;
-        fs::rename(self.dir, previous.join(self.attempt.to_string()))?;
-        Ok(())
-    }
-
     pub fn execute(
         &mut self,
         job: &Job,
@@ -56,7 +49,8 @@ impl Task<'_> {
         remote: Option<&Remote>,
     ) -> Result<u8> {
         let start = Instant::now();
-        let last = self.attempt + u32::from(job.retries);
+        let first = self.attempt;
+        let last = first + u32::from(job.retries);
         loop {
             fs::create_dir_all(self.dir.join("out"))?;
             let result = match remote {
@@ -72,6 +66,10 @@ impl Task<'_> {
                 Ok(code) => job.retry_on.contains(code),
                 Err(_) => job.retry_transport && remote.is_some(),
             };
+            if code == 0 && job.resumable {
+                let digest = recovery::output_digest(&self.dir.join("out"))?;
+                store::write(&self.dir.join("output.sha256"), digest)?;
+            }
             let meta = serde_json::json!({"attempt":self.attempt,"elapsed_ms":start.elapsed().as_millis(),"exit":code});
             store::save(&self.dir.join("result.json"), &meta)?;
             if !retry || self.attempt >= last || process::cancelled(self.run) {
@@ -82,7 +80,7 @@ impl Task<'_> {
                 "task {}: retrying after attempt {}",
                 self.index, self.attempt
             );
-            let backoff = Duration::from_millis(100 << self.attempt.min(5));
+            let backoff = Duration::from_millis(100 << (self.attempt - first).min(5));
             let wait = Instant::now();
             while wait.elapsed() < backoff {
                 if process::cancelled(self.run) {
@@ -90,8 +88,7 @@ impl Task<'_> {
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            self.archive_attempt()?;
-            self.attempt += 1;
+            self.attempt = recovery::next_attempt(self.run, self.index, self.dir)?;
         }
     }
 }

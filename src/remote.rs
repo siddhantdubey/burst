@@ -59,7 +59,7 @@ pub fn valid_host(s: &str) -> bool {
 }
 
 impl Remote {
-    pub fn start(job: &Job, worker: usize, run: &Path, ttl: u64) -> Result<Self> {
+    pub fn start(job: &Job, worker: usize, pass: usize, run: &Path, ttl: u64) -> Result<Self> {
         let host = if job.boat {
             provision(job, ttl)?
         } else {
@@ -70,11 +70,11 @@ impl Remote {
             host,
             boat: job.boat,
             prepared: false,
-            root: format!(".burst-{id}-{worker}"),
+            root: format!(".burst-{id}-{pass}-{worker}"),
         };
         if remote.boat {
             eprintln!("worker {worker}: {}", remote.host);
-            if let Err(e) = fs::write(run.join(format!("worker-{worker}")), &remote.host) {
+            if let Err(e) = fs::write(run.join(format!("worker-{pass}-{worker}")), &remote.host) {
                 checked(boat("stop").arg(&remote.host))?;
                 return Err(e.into());
             }
@@ -175,7 +175,7 @@ exit \"$code\"",
         Ok(code)
     }
 
-    pub fn finish(&self, run: &Path, worker: usize) -> Result<()> {
+    pub fn finish(&self, run: &Path, worker: usize, pass: usize) -> Result<()> {
         if self.boat {
             let usage = checked(boat("usage").args([&self.host, "--json"]));
             checked(boat("stop").arg(&self.host))
@@ -185,7 +185,7 @@ exit \"$code\"",
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| v["dollars"].as_f64());
             if let Some(cost) = cost {
-                fs::write(run.join(format!("cost-{worker}")), cost.to_string())?;
+                fs::write(run.join(format!("cost-{pass}-{worker}")), cost.to_string())?;
             } else {
                 eprintln!("worker {worker}: Boat usage unavailable");
             }

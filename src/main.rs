@@ -1,5 +1,6 @@
 mod history;
 mod process;
+mod recovery;
 mod remote;
 mod run;
 mod store;
@@ -32,6 +33,8 @@ enum Action {
         #[command(flatten)]
         job: Job,
     },
+    /// Retry failed, unfinished or damaged tasks from an original snapshot
+    Resume { id: String },
     /// Preview the files an isolated task would receive
     Files {
         #[arg(long)]
@@ -57,7 +60,7 @@ enum Action {
     Costs { id: String },
 }
 
-#[derive(Args)]
+#[derive(Args, serde::Serialize, serde::Deserialize)]
 struct Job {
     /// Run on an SSH host (repeat to assign workers round-robin)
     #[arg(long, conflicts_with = "boat")]
@@ -77,6 +80,9 @@ struct Job {
     /// Seconds allowed per task
     #[arg(long, default_value="900", value_parser=clap::value_parser!(u32).range(1..=86400))]
     timeout: u32,
+    /// Keep argv and a private snapshot for replay. Always run isolated.
+    #[arg(long)]
+    resumable: bool,
     /// Run the first task successfully before starting more workers
     #[arg(long)]
     canary: bool,
@@ -117,6 +123,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
             Ok(0)
         }
         Verify { id } => workspace::verify(&home, &id, cli.json),
+        Resume { id } => run::resume(&home, &id, cli.json),
         Run(job) => run::execute(&home, job, None, 1, cli.json),
         Map { jobs, workers, job } => {
             let count = jobs.unwrap_or(workers).get();

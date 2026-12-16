@@ -2,6 +2,7 @@ use crate::{
     Job,
     history::{Summary, show},
     process,
+    recovery::{self, Recipe},
     remote::{self, Remote},
     store,
     task::Task,
@@ -11,7 +12,7 @@ use anyhow::{Result, ensure};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::mpsc::Sender,
     thread,
@@ -21,8 +22,9 @@ use std::{
 struct Batch<'a> {
     job: &'a Job,
     run: &'a Path,
-    archive: Option<PathBuf>,
-    jobs: usize,
+    snapshot: Option<&'a workspace::Snapshot>,
+    pending: &'a [usize],
+    pass: usize,
     next: AtomicUsize,
     halted: AtomicBool,
     map: bool,
@@ -36,29 +38,32 @@ impl Batch<'_> {
         }
         let mut remote = if self.job.boat || !self.job.ssh.is_empty() {
             let ttl = (self.job.timeout as u64 + 90)
-                .saturating_mul(self.jobs as u64)
+                .saturating_mul(self.pending.len() as u64)
                 .saturating_mul(1 + u64::from(self.job.retries))
                 .saturating_add(300)
                 .min(86400);
-            Some(Remote::start(self.job, n, self.run, ttl)?)
+            Some(Remote::start(self.job, n, self.pass, self.run, ttl)?)
         } else {
             None
         };
         let result = self.tasks(remote.as_mut(), gate);
         if let Some(remote) = remote {
-            remote.finish(self.run, n)?;
+            remote.finish(self.run, n, self.pass)?;
         }
         result
     }
 
     fn tasks(&self, mut remote: Option<&mut Remote>, mut gate: Option<Sender<()>>) -> Result<u8> {
         if let Some(remote) = &mut remote {
-            remote.prepare(self.archive.as_deref())?
+            remote.prepare(self.snapshot.map(|s| s.archive.as_path()))?
         }
         let mut exit = 0;
         loop {
-            let index = self.next.fetch_add(1, Ordering::Relaxed);
-            if index >= self.jobs || self.halted.load(Ordering::Acquire) {
+            let offset = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&index) = self.pending.get(offset) else {
+                break;
+            };
+            if self.halted.load(Ordering::Acquire) {
                 break;
             }
             if process::cancelled(self.run) {
@@ -79,7 +84,11 @@ impl Batch<'_> {
                 })
                 .collect();
             let mut task = Task {
-                attempt: 1,
+                attempt: if self.pass > 1 {
+                    recovery::next_attempt(self.run, index, &dir)?
+                } else {
+                    1
+                },
                 index,
                 dir: &dir,
                 run: self.run,
@@ -89,8 +98,8 @@ impl Batch<'_> {
             };
             let result = task.execute(
                 self.job,
-                self.map || self.job.empty,
-                self.archive.as_deref(),
+                self.map || self.job.empty || self.job.resumable,
+                self.snapshot.map(|s| s.archive.as_path()),
                 remote.as_deref(),
             );
             if !matches!(result, Ok(0)) && (self.job.fail_fast || gate.is_some()) {
@@ -131,20 +140,20 @@ pub fn execute(
     } else {
         "ssh"
     };
-    ctrlc::set_handler(|| process::INTERRUPTED.store(true, Ordering::Relaxed))?;
     let start = Instant::now();
-    let temp = store::private_temp()?;
-    let snapshot = if !job.empty && (map.is_some() || backend != "local") {
-        Some(workspace::snapshot(home, temp.path(), job.untracked)?)
-    } else {
-        None
-    };
-    let dir = tempfile::Builder::new()
+    let run = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .prefix("")
         .rand_bytes(12)
-        .tempdir_in(home)?
-        .keep();
+        .tempdir_in(home)?;
+    let dir = run.path();
+    let temp = store::private_temp()?;
+    let snapshot = if !job.empty && (map.is_some() || backend != "local" || job.resumable) {
+        let dest = if job.resumable { dir } else { temp.path() };
+        Some(workspace::snapshot(home, dest, job.untracked)?)
+    } else {
+        None
+    };
     fs::create_dir(dir.join("tasks"))?;
     let lock = fs::File::create(dir.join("active"))?;
     lock.lock()?;
@@ -156,29 +165,78 @@ pub fn execute(
             fs::write(dir.join("untracked"), "")?
         }
     }
-    let mut summary = Summary {
+    let summary = Summary {
         input: snapshot.as_ref().map(|s| s.manifest.digest.clone()),
         id,
         backend: backend.into(),
         jobs,
         workers,
+        resumable: job.resumable,
+        pass: 1,
+        reused: 0,
         exit: None,
         elapsed_ms: None,
     };
-    summary.save(&dir)?;
+    let recipe = Recipe::save(dir, job, map.is_some(), snapshot.as_ref())?;
+    let dir = run.keep();
+    let pending = (0..jobs).collect::<Vec<_>>();
+    drive(&dir, summary, recipe, snapshot, &pending, start, json)
+}
+
+pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
+    let start = Instant::now();
+    let dir = store::run_dir(home, id)?;
+    let lock = fs::File::open(dir.join("active"))?;
+    ensure!(lock.try_lock().is_ok(), "run {id} is already active");
+    let (recipe, snapshot) = Recipe::load(&dir)?;
+    let mut summary: Summary = store::read(&dir.join("run.json"))?;
+    let pending = (0..summary.jobs)
+        .filter(|i| !recovery::reusable(&dir.join("tasks").join(i.to_string())))
+        .collect::<Vec<_>>();
+    if pending.is_empty() && summary.exit == Some(0) {
+        show(&dir, json)?;
+        return Ok(0);
+    }
+    if dir.join("stop").try_exists()? {
+        fs::remove_file(dir.join("stop"))?;
+    }
+    summary.pass += 1;
+    summary.exit = None;
+    summary.elapsed_ms = None;
+    summary.reused = summary.jobs - pending.len();
+    drive(&dir, summary, recipe, snapshot, &pending, start, json)
+}
+
+fn drive(
+    dir: &Path,
+    mut summary: Summary,
+    recipe: Recipe,
+    snapshot: Option<workspace::Snapshot>,
+    pending: &[usize],
+    start: Instant,
+    json: bool,
+) -> Result<u8> {
+    ctrlc::set_handler(|| process::INTERRUPTED.store(true, Ordering::Relaxed))?;
+    let workers = summary.workers.min(pending.len());
+    summary.save(dir)?;
     eprintln!(
-        "burst {} · {backend} · {jobs} task(s) on {workers} worker(s)",
-        summary.id
+        "burst {} · {} · {} task(s) on {workers} worker(s) · {} reused",
+        summary.id,
+        summary.backend,
+        pending.len(),
+        summary.reused
     );
+    let job = &recipe.job;
     let batch = Batch {
-        job: &job,
-        run: &dir,
-        archive: snapshot.map(|s| s.archive),
-        jobs,
+        job,
+        run: dir,
+        snapshot: snapshot.as_ref(),
+        pending,
+        pass: summary.pass,
         next: AtomicUsize::new(0),
         halted: AtomicBool::new(false),
-        map: map.is_some(),
-        stream: map.is_none() && !json,
+        map: recipe.map,
+        stream: !recipe.map && !json,
     };
 
     let mut exit = 0;
@@ -186,13 +244,13 @@ pub fn execute(
     thread::scope(|scope| {
         let mut threads = Vec::with_capacity(workers);
         let mut first = 0;
-        if job.canary {
+        if job.canary && workers > 0 {
             let (tx, rx) = std::sync::mpsc::channel();
             threads.push(scope.spawn(move || batch.worker(0, Some(tx))));
             first = if rx.recv().is_ok() { 1 } else { workers };
         }
         for n in first..workers {
-            if batch.next.load(Ordering::Relaxed) >= jobs {
+            if batch.next.load(Ordering::Relaxed) >= pending.len() {
                 break;
             }
             threads.push(scope.spawn(move || batch.worker(n, None)));
@@ -207,14 +265,14 @@ pub fn execute(
             }
         }
     });
-    if process::cancelled(&dir) {
+    if process::cancelled(dir) {
         exit = 130
     }
     summary.exit = Some(exit);
     summary.elapsed_ms = Some(start.elapsed().as_millis());
-    summary.save(&dir)?;
-    if json || map.is_some() {
-        show(&dir, json)?
+    summary.save(dir)?;
+    if json || recipe.map {
+        show(dir, json)?
     }
     Ok(exit)
 }

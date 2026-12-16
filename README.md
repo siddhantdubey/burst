@@ -25,7 +25,9 @@ burst costs <id>       # reported Boat usage
 
 Use `--canary` to try task 0 before launching more workers. `--fail-fast` stops dispatch after a failure. For repeatable work, `--retries 2` retries temporary exits (75) twice. Set `--retry-on 75,124` to include timeouts. `--retry-transport` opts into rerunning remote commands whose outcome may be unknown. Each attempt has a one-based `BURST_ATTEMPT`. Earlier outputs stay under `attempts/<task>/<attempt>` in the run directory.
 
-Local `run` uses your current directory. Maps and remote runs snapshot tracked files below it, including unstaged edits. Use `--untracked` to include non-ignored extras or `--empty` to skip the snapshot. A .burstignore file in the working directory applies Git-style exclusions. Each task gets a fresh copy. Use trusted code and hosts. Check what you upload. Symlinks and submodules are unsupported.
+For repeatable batches, `--resumable` keeps the original arguments and snapshot on disk. Avoid secrets in arguments. `burst resume <id>` uses that snapshot and the current environment. It skips successful tasks whose output files still match. Resuming can start new paid workers.
+
+Local `run` uses your current directory unless isolated with `--empty` or `--resumable`. Maps and remote runs snapshot tracked files below it, including unstaged edits. Use `--untracked` to include non-ignored extras or `--empty` to skip the snapshot. A .burstignore file in the working directory applies Git-style exclusions. Each task gets a fresh copy. Use trusted code and hosts. Check what you upload. Symlinks and submodules are unsupported.
 
 Requires Unix and Git for snapshots. Remote workers need tar and GNU timeout. SSH uses your OpenSSH config. Boat uses the signed-in Boat CLI and incurs usage charges. Cancellation is best effort remotely. Keep Burst running until it finishes.
 

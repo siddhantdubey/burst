@@ -14,6 +14,12 @@ pub struct Summary {
     pub input: Option<String>,
     pub jobs: usize,
     pub workers: usize,
+    #[serde(default)]
+    pub resumable: bool,
+    #[serde(default)]
+    pub reused: usize,
+    #[serde(default)]
+    pub pass: usize,
     pub exit: Option<u8>,
     pub elapsed_ms: Option<u128>,
 }
@@ -99,22 +105,25 @@ fn costs(path: &Path, summary: &Summary, json: bool) -> Result<()> {
     );
     let mut total = 0.;
     let mut reports = 0;
-    for n in 0..summary.workers {
-        if let Ok(raw) = fs::read_to_string(path.join(format!("cost-{n}"))) {
-            total += raw.parse::<f64>()?;
+    let mut workers = 0;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("worker-") {
+            workers += 1;
+        } else if name.starts_with("cost-") {
+            total += fs::read_to_string(entry.path())?.parse::<f64>()?;
             reports += 1;
         }
     }
     if json {
         println!(
             "{}",
-            serde_json::json!({"dollars":total,"reported":reports,"workers":summary.workers})
+            serde_json::json!({"dollars":total,"reported":reports,"workers":workers})
         )
     } else {
-        println!(
-            "${total:.6} ({reports}/{} workers reported)",
-            summary.workers
-        )
+        println!("${total:.6} ({reports}/{} workers reported)", workers)
     }
     Ok(())
 }

@@ -435,3 +435,109 @@ fn burst_state_is_excluded_from_project_snapshots() {
     report(burst(p).args(["run", "--", "true"]).output().unwrap(), 0);
     assert_eq!(before, files());
 }
+
+#[test]
+fn resume_reuses_intact_outputs_and_original_snapshot() {
+    let root = repo();
+    let p = root.path();
+    let run = report(
+        burst(p)
+            .args([
+                "map",
+                "--resumable",
+                "-j",
+                "4",
+                "--",
+                "sh",
+                "-ec",
+                r#"cat "input file" > "$BURST_OUT/value"
+            echo "$BURST_ATTEMPT"
+            if test {i} = 1 && test "$BURST_ATTEMPT" = 1; then exit 6; fi"#,
+            ])
+            .output()
+            .unwrap(),
+        6,
+    );
+    let id = run["id"].as_str().unwrap();
+    let tasks = Path::new(run["path"].as_str().unwrap());
+    fs::write(p.join("input file"), "later").unwrap();
+    fs::write(tasks.join("2/out/value"), "edited").unwrap();
+    fs::remove_file(tasks.join("3/out/value")).unwrap();
+    let resume = || report(burst(p).args(["resume", id]).output().unwrap(), 0);
+    let second = resume();
+    assert_eq!(second["pass"], 2);
+    assert_eq!(second["reused"], 1);
+    assert_eq!(second["completed"], 4);
+    assert_eq!(second["input"], run["input"]);
+    for i in 0..4 {
+        assert_eq!(
+            fs::read_to_string(tasks.join(format!("{i}/out/value"))).unwrap(),
+            "modified"
+        );
+        assert_eq!(
+            fs::read_to_string(tasks.join(format!("{i}/stdout"))).unwrap(),
+            if i == 0 { "1\n" } else { "2\n" }
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(tasks.parent().unwrap().join("attempts/1/1/exit")).unwrap(),
+        "6"
+    );
+    assert_eq!(resume()["pass"], 2);
+    fs::write(tasks.parent().unwrap().join("source.tar"), "broken").unwrap();
+    let bad = burst(p).args(["resume", id]).output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("damaged"));
+}
+
+#[test]
+fn replay_is_explicit_and_resumes_never_run_tasks() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    let run = report(
+        burst(p)
+            .args(["run", "--empty", "--", "true"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let dir = Path::new(run["path"].as_str().unwrap()).parent().unwrap();
+    assert!(!dir.join("recipe.json").exists());
+    assert!(
+        !burst(p)
+            .args(["resume", run["id"].as_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let failed = report(
+        burst(p)
+            .args([
+                "map",
+                "--resumable",
+                "--empty",
+                "--canary",
+                "-j",
+                "3",
+                "--",
+                "sh",
+                "-ec",
+                r#"test {i} != 0 || test "$BURST_ATTEMPT" -gt 1"#,
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(failed["completed"], 1);
+    let resumed = report(
+        burst(p)
+            .args(["resume", failed["id"].as_str().unwrap()])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(resumed["completed"], 3);
+    assert_eq!(resumed["reused"], 0);
+}
