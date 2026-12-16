@@ -9,6 +9,7 @@ mod remote;
 mod run;
 mod store;
 mod task;
+mod timing;
 mod workspace;
 
 use anyhow::{Result, ensure};

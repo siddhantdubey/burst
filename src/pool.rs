@@ -287,6 +287,7 @@ pub fn acquire(home: &Path, name: &str, count: usize) -> Result<Allocation> {
 }
 
 pub struct Info {
+    pub id: String,
     pub available: usize,
     pub backend: String,
 }
@@ -306,6 +307,7 @@ pub fn inspect(home: &Path, name: &str) -> Result<Info> {
     }
     drop(guard);
     Ok(Info {
+        id: pool.id,
         available,
         backend: pool.backend,
     })

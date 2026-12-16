@@ -40,6 +40,7 @@ Named pools keep a private `BURST_CACHE` directory per worker across runs. Tasks
 ```sh
 burst pool create build --ssh buildbox -w 2    # or --local
 burst run --pool build -- sh -c 'CARGO_TARGET_DIR="$BURST_CACHE" cargo test'
+burst auto --compare build -- pytest -q        # use recorded local and pool times
 burst pool list
 burst pool close build                         # deletes caches
 ```

@@ -191,7 +191,11 @@ pub fn execute(
         input: snapshot.as_ref().map(|s| s.manifest.digest.clone()),
         id,
         pool: job.pool.clone(),
-        pool_id: None,
+        pool_id: job
+            .plan
+            .as_ref()
+            .and_then(|p| p.schedule.as_ref())
+            .and_then(|s| s.pool_id.clone()),
         backend: backend.into(),
         jobs,
         workers,
@@ -208,7 +212,7 @@ pub fn execute(
     let allocation = allocate(home, &mut summary, jobs)?;
     let budget = reserve(home, &recipe.job, &summary, jobs)?;
     let dir = run.keep();
-    let pending = (0..jobs).collect::<Vec<_>>();
+    let pending = order(&recipe.job, jobs);
     Session {
         summary,
         recipe,
@@ -221,6 +225,14 @@ pub fn execute(
     .drive(&dir, json)
 }
 
+fn order(job: &Job, jobs: usize) -> Vec<usize> {
+    job.plan
+        .as_ref()
+        .and_then(|p| p.schedule.as_ref())
+        .map(|s| s.order.clone())
+        .unwrap_or_else(|| (0..jobs).collect())
+}
+
 pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
     let start = Instant::now();
     let dir = store::run_dir(home, id)?;
@@ -229,7 +241,8 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
     let (mut recipe, snapshot) = Recipe::load(&dir)?;
     recipe.job.detach = false;
     let mut summary: Summary = store::read(&dir.join("run.json"))?;
-    let pending = (0..summary.jobs)
+    let pending = order(&recipe.job, summary.jobs)
+        .into_iter()
         .filter(|i| !recovery::reusable(&dir.join("tasks").join(i.to_string())))
         .collect::<Vec<_>>();
     if pending.is_empty() && summary.exit == Some(0) {
@@ -391,6 +404,12 @@ impl Session {
         summary.exit = Some(exit);
         summary.elapsed_ms = Some(start.elapsed().as_millis());
         summary.save(dir)?;
+        if let Some(schedule) = job.plan.as_ref().and_then(|p| p.schedule.as_ref())
+            && let Err(error) =
+                crate::timing::record(dir.parent().unwrap(), dir, &summary, schedule)
+        {
+            eprintln!("could not save timing history: {error:#}");
+        }
         if !job.detach && (json || recipe.map) {
             show(dir, json)?
         }

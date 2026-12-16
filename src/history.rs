@@ -75,6 +75,10 @@ pub fn show(path: &Path, json: bool) -> Result<()> {
         value["failed"] = failed.len().into();
         if let Some(p) = plan {
             value["kind"] = p.kind.into();
+            if let Some(schedule) = p.schedule {
+                value["decision"] = schedule.decision.into();
+                value["estimates"] = serde_json::to_value(schedule.estimates)?;
+            }
             value["failed_files"] = failed
                 .iter()
                 .filter_map(|&i| p.files.get(i).cloned())

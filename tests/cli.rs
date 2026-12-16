@@ -1118,3 +1118,103 @@ fn custom_patterns_preserve_filename_arguments_and_label_failed_tests() {
         "separate argument",
     );
 }
+
+#[test]
+fn the_planner_requires_evidence_from_both_targets_and_a_free_matching_pool() {
+    let root = repo();
+    let p = root.path();
+    let pool = ["pool", "create", "cached", "--local"];
+    call(p, &pool, 0);
+    let choose = |action: &str, flag: &str| {
+        call(
+            p,
+            &[
+                action,
+                flag,
+                "cached",
+                "--",
+                "sh",
+                "-ec",
+                r#"if test -z "$BURST_CACHE"; then sleep 0.4; else echo seen >> "$BURST_CACHE/events"; fi"#,
+            ],
+            0,
+        )
+    };
+    let plan = || choose("plan", "--compare");
+    assert!(plan()["pool"].is_null());
+    assert!(choose("auto", "--compare")["pool"].is_null());
+    assert_eq!(plan()["estimates"][0]["samples"], 1);
+    assert_eq!(choose("auto", "--pool")["pool"], "cached");
+    assert_eq!(plan()["pool"], "cached");
+    assert_eq!(choose("auto", "--compare")["pool"], "cached");
+    assert_eq!(
+        fs::read_to_string(p.join(".state/pools/cached/0/cache/events")).unwrap(),
+        "seen\nseen\n"
+    );
+    let other = call(
+        p,
+        &[
+            "run", "--detach", "--empty", "--pool", "cached", "--", "sleep", "20",
+        ],
+        0,
+    );
+    let id = other["id"].as_str().unwrap();
+    assert!(plan()["pool"].is_null());
+    call(p, &["stop", id], 0);
+    call(p, &["wait", id], 130);
+    call(p, &["pool", "close", "cached"], 0);
+    call(p, &pool, 0);
+    assert!(plan()["pool"].is_null());
+}
+
+#[test]
+fn warm_scheduling_runs_long_files_first_without_changing_indices() {
+    let root = repo();
+    let p = root.path();
+    add(p, &[("a.task", "a"), ("b.task", "b"), ("c.task", "c")]);
+    let invoke = |action: &str| {
+        call(
+            p,
+            &[
+                action,
+                "--each",
+                "*.task",
+                "-w",
+                "1",
+                "--",
+                "sh",
+                "-ec",
+                r#"if test "$1" = ./c.task; then sleep 0.2; fi; echo "$BURST_INDEX $1""#,
+                "sh",
+                "{file}",
+            ],
+            0,
+        )
+    };
+    assert_eq!(
+        invoke("plan")["dispatch_order"],
+        serde_json::json!([0, 1, 2])
+    );
+    invoke("auto");
+    assert_eq!(invoke("plan")["dispatch_order"][0], 2);
+    let warm = invoke("auto");
+    let tasks = Path::new(warm["path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(tasks.join("2/stdout")).unwrap(),
+        "2 ./c.task\n"
+    );
+    add(p, &[("d.task", "d")]);
+    assert_eq!(invoke("plan")["estimates"][0]["samples"], 0);
+}
+
+#[test]
+fn failed_attempts_do_not_train_or_reveal_the_command_in_history() {
+    let root = repo();
+    let p = root.path();
+    let command = ["--", "sh", "-c", "echo marker-token; exit 8"];
+    report(burst(p).arg("auto").args(command).output().unwrap(), 8);
+    let plan = report(burst(p).arg("plan").args(command).output().unwrap(), 0);
+    assert_eq!(plan["estimates"][0]["samples"], 0);
+    let status = burst(p).arg("status").output().unwrap();
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("marker-token"));
+}

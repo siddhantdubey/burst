@@ -1,4 +1,4 @@
-use crate::{Job, pool, run, workspace};
+use crate::{Job, run, timing, workspace};
 use anyhow::{Result, bail, ensure};
 use clap::Args;
 use globset::GlobBuilder;
@@ -13,6 +13,9 @@ pub struct Options {
     /// One task for each matching input. Pass {file} as a separate argument.
     #[arg(long, value_name = "GLOB")]
     each: Option<String>,
+    /// Choose local or this existing pool using successful historical runs
+    #[arg(long,value_name="NAME",conflicts_with_all=["ssh","boat","pool"])]
+    compare: Option<String>,
     #[command(flatten)]
     pub job: Job,
 }
@@ -23,6 +26,7 @@ pub struct Plan {
     pub files: Vec<String>,
     pub reason: String,
     inventory: String,
+    pub schedule: Option<timing::Schedule>,
 }
 
 fn node(name: &str) -> bool {
@@ -93,6 +97,7 @@ impl Plan {
             kind: "single".into(),
             files: vec![],
             reason: reason.into(),
+            schedule: None,
             inventory: inventory.clone(),
         };
         if let Some(pattern) = each {
@@ -110,6 +115,7 @@ impl Plan {
                 kind: "each".into(),
                 files,
                 reason: format!("input pattern {pattern}"),
+                schedule: None,
                 inventory,
             });
         }
@@ -206,6 +212,7 @@ impl Plan {
             kind: kind.into(),
             files: selected,
             reason: "one isolated task per test file".into(),
+            schedule: None,
             inventory,
         })
     }
@@ -237,10 +244,10 @@ pub fn dispatch(home: &Path, options: Options, execute: bool, json: bool) -> Res
     let mut job = options.job;
     ensure!(!job.empty, "automatic planning requires a Git workspace");
     let paths = workspace::paths(home, job.untracked)?;
-    let plan = Plan::discover(&paths, &mut job.command, options.each.as_deref())?;
+    let mut plan = Plan::discover(&paths, &mut job.command, options.each.as_deref())?;
     let count = plan.files.len().max(1);
     ensure!(count <= 1_000_000, "maximum 1,000,000 tasks");
-    let mut workers = options
+    let workers = options
         .workers
         .map(usize::from)
         .unwrap_or_else(|| {
@@ -252,37 +259,29 @@ pub fn dispatch(home: &Path, options: Options, execute: bool, json: bool) -> Res
                 .min(8)
         })
         .min(count);
-    let backend = if let Some(name) = &job.pool {
-        let info = pool::inspect(home, name)?;
-        ensure!(info.available > 0, "pool {name} unavailable or busy");
-        workers = workers.min(info.available);
-        info.backend
-    } else if job.boat {
-        "boat".into()
-    } else if !job.ssh.is_empty() {
-        "ssh".into()
-    } else {
-        "local".into()
-    };
+    let schedule = timing::choose(home, &mut job, &plan, options.compare.as_deref(), workers)?;
+    let workers = schedule.workers;
+    let backend = &schedule.backend;
     if !execute {
         if json {
             println!(
                 "{}",
-                serde_json::json!({"kind":plan.kind,"command":job.command,"jobs":count,"workers":workers,"backend":backend,"pool":job.pool,"files":plan.files,"reason":plan.reason})
+                serde_json::json!({"kind":plan.kind,"command":job.command,"jobs":count,"workers":workers,"backend":backend,"pool":job.pool,"files":plan.files,"reason":plan.reason,"decision":schedule.decision,"estimates":schedule.estimates,"dispatch_order":schedule.order})
             );
         } else {
             println!(
                 "{} · {backend} · {count} task(s) on {workers} worker(s)",
                 plan.kind
             );
-            println!("{}", plan.reason);
+            println!("{} · {}", plan.reason, schedule.decision);
             for (i, file) in plan.files.iter().enumerate() {
                 println!("{i:>4}  {file}")
             }
         }
         return Ok(0);
     }
-    eprintln!("{} · {}", plan.kind, plan.reason);
+    eprintln!("{} · {} · {}", plan.kind, plan.reason, schedule.decision);
+    plan.schedule = Some(schedule);
     job.plan = Some(Box::new(plan));
     run::execute(home, job, Some(count), workers, json)
 }
