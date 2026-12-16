@@ -62,3 +62,27 @@ pub fn private_temp() -> Result<tempfile::TempDir> {
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?)
 }
+
+pub fn lock_file(path: &Path) -> Result<File> {
+    Ok(File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?)
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn unique_id() -> Result<String> {
+    let temp = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(16)
+        .tempdir()?;
+    Ok(temp.path().file_name().unwrap().to_str().unwrap().into())
+}

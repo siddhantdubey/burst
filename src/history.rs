@@ -12,6 +12,8 @@ pub struct Summary {
     pub id: String,
     pub backend: String,
     pub input: Option<String>,
+    pub pool: Option<String>,
+    pub pool_id: Option<String>,
     pub jobs: usize,
     pub workers: usize,
     #[serde(default)]
@@ -107,6 +109,10 @@ fn costs(path: &Path, summary: &Summary, json: bool) -> Result<()> {
     ensure!(
         summary.backend == "boat",
         "cost reporting is only available for Boat"
+    );
+    ensure!(
+        summary.pool.is_none(),
+        "pooled workers are shared across runs, use the provider usage report"
     );
     let mut total = 0.;
     let mut reports = 0;

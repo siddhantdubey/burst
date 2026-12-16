@@ -16,6 +16,7 @@ pub struct Task<'a> {
     pub dir: &'a Path,
     pub timeout: u64,
     pub stream: bool,
+    pub cache: Option<&'a Path>,
 }
 
 impl Task<'_> {
@@ -25,6 +26,11 @@ impl Task<'_> {
             .env("BURST_INDEX", self.index.to_string())
             .env("BURST_ATTEMPT", self.attempt.to_string())
             .env("BURST_OUT", self.dir.join("out"));
+        if let Some(slot) = self.cache {
+            cmd.env("BURST_CACHE", slot.join("cache"));
+        } else {
+            cmd.env_remove("BURST_CACHE");
+        }
         let work = isolated.then(store::private_temp).transpose()?;
         if let Some(work) = &work {
             if let Some(file) = archive {

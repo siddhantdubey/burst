@@ -31,6 +31,17 @@ For repeatable batches, `--resumable` keeps the original arguments and snapshot 
 
 Local `run` uses your current directory unless isolated with `--empty` or `--resumable`. Maps and remote runs snapshot tracked files below it, including unstaged edits. Use `--untracked` to include non-ignored extras or `--empty` to skip the snapshot. A .burstignore file in the working directory applies Git-style exclusions. Each task gets a fresh copy. Use trusted code and hosts. Check what you upload. Symlinks and submodules are unsupported.
 
+Named pools keep a private `BURST_CACHE` directory per worker across runs. Tasks still get fresh workspaces. Pick a separate pool for each trust boundary. Busy slots stay leased to the current run.
+
+```sh
+burst pool create build --ssh buildbox -w 2    # or --local
+burst run --pool build -- sh -c 'CARGO_TARGET_DIR="$BURST_CACHE" cargo test'
+burst pool list
+burst pool close build                         # deletes caches
+```
+
+`burst pool create vm --boat --from my-snapshot --ttl 900` starts paid workers immediately. Close them when finished. TTL is in seconds.
+
 Requires Unix and Git for snapshots. Remote workers need tar and GNU timeout. SSH uses your OpenSSH config. Boat uses the signed-in Boat CLI and incurs usage charges. Cancellation is best effort remotely. Detached jobs still need the local machine running.
 
 Use `--json` for scripting and `--timeout` for a per-task limit in seconds. Results stay under `~/.burst` or `BURST_HOME`.

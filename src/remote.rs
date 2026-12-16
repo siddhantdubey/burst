@@ -7,11 +7,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command, time::Duration};
 
+#[derive(Clone)]
 pub struct Remote {
     host: String,
     boat: bool,
     root: String,
     prepared: bool,
+    pooled: bool,
 }
 
 fn quote(arg: &str) -> String {
@@ -24,7 +26,7 @@ fn boat(action: &str) -> Command {
     cmd
 }
 
-fn provision(job: &Job, ttl: u64) -> Result<String> {
+pub fn provision(from: Option<&str>, ttl: u64) -> Result<String> {
     let mut cmd = boat("new");
     cmd.args([
         "--no-env",
@@ -33,7 +35,7 @@ fn provision(job: &Job, ttl: u64) -> Result<String> {
         "--ttl",
         &ttl.to_string(),
     ]);
-    if let Some(name) = &job.from {
+    if let Some(name) = from {
         cmd.arg("--from").arg(name);
     }
     let events = checked(&mut cmd)?;
@@ -59,9 +61,45 @@ pub fn valid_host(s: &str) -> bool {
 }
 
 impl Remote {
+    pub fn pool(host: &str, boat: bool, root: String) -> Result<Self> {
+        ensure!(
+            valid_host(host) && valid_host(&root),
+            "invalid pool configuration"
+        );
+        Ok(Self {
+            host: host.into(),
+            boat,
+            root,
+            prepared: false,
+            pooled: true,
+        })
+    }
+
+    pub fn initialize(&self) -> Result<()> {
+        checked(&mut self.exec(&format!("set -eu; command -v tar >/dev/null; command -v timeout >/dev/null; mkdir -m 700 {0}; mkdir -m 700 {0}/cache", self.root), 30))?;
+        Ok(())
+    }
+
+    pub fn destroy(&self) -> Result<()> {
+        if self.boat {
+            checked(boat("stop").arg(&self.host))
+                .with_context(|| format!("stop sandbox {} manually", self.host))?;
+        } else {
+            checked(&mut self.exec(&format!("rm -rf {}", self.root), 30))?;
+        }
+        Ok(())
+    }
+
+    pub fn for_run(&self, run: &Path, pass: usize) -> Self {
+        let mut remote = self.clone();
+        let id = run.file_name().unwrap().to_str().unwrap();
+        remote.root = format!("{}/run-{id}-{pass}", self.root);
+        remote
+    }
+
     pub fn start(job: &Job, worker: usize, pass: usize, run: &Path, ttl: u64) -> Result<Self> {
         let host = if job.boat {
-            provision(job, ttl)?
+            provision(job.from.as_deref(), ttl)?
         } else {
             job.ssh[worker % job.ssh.len()].clone()
         };
@@ -70,6 +108,7 @@ impl Remote {
             host,
             boat: job.boat,
             prepared: false,
+            pooled: false,
             root: format!(".burst-{id}-{pass}-{worker}"),
         };
         if remote.boat {
@@ -145,6 +184,7 @@ impl Remote {
         let script = format!(
             "set -eu
 cd {root}
+{cache}
 mkdir work-{index}-{attempt} out-{index}-{attempt}
 export BURST_INDEX={index} BURST_ATTEMPT={attempt} BURST_OUT=\"$PWD/out-{index}-{attempt}\"
 if test -f source.tar; then tar -xf source.tar -C work-{index}-{attempt}; fi
@@ -153,7 +193,12 @@ code=0
 tar -cf result-{index}-{attempt}.tar -C out-{index}-{attempt} .
 rm -rf work-{index}-{attempt} out-{index}-{attempt}
 exit \"$code\"",
-            root = self.root
+            root = self.root,
+            cache = if self.pooled {
+                r#"export BURST_CACHE="$PWD/../cache""#
+            } else {
+                "unset BURST_CACHE"
+            }
         );
         let mut cmd = self.exec(&script, timeout + 60);
         let code = process::task(
@@ -176,7 +221,7 @@ exit \"$code\"",
     }
 
     pub fn finish(&self, run: &Path, worker: usize, pass: usize) -> Result<()> {
-        if self.boat {
+        if self.boat && !self.pooled {
             let usage = checked(boat("usage").args([&self.host, "--json"]));
             checked(boat("stop").arg(&self.host))
                 .with_context(|| format!("stop sandbox {} manually", self.host))?;

@@ -1,5 +1,6 @@
 mod background;
 mod history;
+mod pool;
 mod process;
 mod recovery;
 mod remote;
@@ -25,6 +26,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Manage named workers and their caches
+    #[command(subcommand)]
+    Pool(pool::Action),
     /// Execute one command
     Run(Job),
     /// Run indexed tasks in isolated working directories
@@ -72,6 +76,10 @@ enum Action {
 
 #[derive(Args, serde::Serialize, serde::Deserialize)]
 struct Job {
+    /// Lease workers from a named pool
+    #[arg(long, conflicts_with_all=["boat","ssh"])]
+    #[serde(default)]
+    pool: Option<String>,
     /// Run on an SSH host (repeat to assign workers round-robin)
     #[arg(long, conflicts_with = "boat")]
     ssh: Vec<String>,
@@ -137,6 +145,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
         nix::unistd::setsid()?;
     }
     match cli.command {
+        Pool(action) => pool::dispatch(&home, action, cli.json),
         Wait { id, timeout } => background::wait(&home, &id, timeout, cli.json),
         Files { untracked } => {
             workspace::list(&home, untracked, cli.json)?;

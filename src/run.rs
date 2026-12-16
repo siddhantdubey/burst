@@ -1,6 +1,7 @@
 use crate::{
     Job,
     history::{Summary, show},
+    pool::{self, Allocation, Lease},
     process,
     recovery::{self, Recipe},
     remote::{self, Remote},
@@ -21,6 +22,7 @@ use std::{
 
 struct Batch<'a> {
     job: &'a Job,
+    slots: &'a [Lease],
     run: &'a Path,
     snapshot: Option<&'a workspace::Snapshot>,
     pending: &'a [usize],
@@ -36,7 +38,10 @@ impl Batch<'_> {
         if process::cancelled(self.run) {
             return Ok(130);
         }
-        let mut remote = if self.job.boat || !self.job.ssh.is_empty() {
+        let slot = self.slots.get(n);
+        let mut remote = if let Some(slot) = slot {
+            slot.remote.as_ref().map(|r| r.for_run(self.run, self.pass))
+        } else if self.job.boat || !self.job.ssh.is_empty() {
             let ttl = (self.job.timeout as u64 + 90)
                 .saturating_mul(self.pending.len() as u64)
                 .saturating_mul(1 + u64::from(self.job.retries))
@@ -46,14 +51,19 @@ impl Batch<'_> {
         } else {
             None
         };
-        let result = self.tasks(remote.as_mut(), gate);
+        let result = self.tasks(remote.as_mut(), slot, gate);
         if let Some(remote) = remote {
             remote.finish(self.run, n, self.pass)?;
         }
         result
     }
 
-    fn tasks(&self, mut remote: Option<&mut Remote>, mut gate: Option<Sender<()>>) -> Result<u8> {
+    fn tasks(
+        &self,
+        mut remote: Option<&mut Remote>,
+        slot: Option<&Lease>,
+        mut gate: Option<Sender<()>>,
+    ) -> Result<u8> {
         if let Some(remote) = &mut remote {
             remote.prepare(self.snapshot.map(|s| s.archive.as_path()))?
         }
@@ -95,10 +105,11 @@ impl Batch<'_> {
                 args,
                 timeout: self.job.timeout.into(),
                 stream: self.stream,
+                cache: slot.map(|s| s.dir.as_path()),
             };
             let result = task.execute(
                 self.job,
-                self.map || self.job.empty || self.job.resumable,
+                self.map || self.job.empty || self.job.resumable || slot.is_some(),
                 self.snapshot.map(|s| s.archive.as_path()),
                 remote.as_deref(),
             );
@@ -148,7 +159,9 @@ pub fn execute(
         .tempdir_in(home)?;
     let dir = run.path();
     let temp = store::private_temp()?;
-    let snapshot = if !job.empty && (map.is_some() || backend != "local" || job.resumable) {
+    let snapshot = if !job.empty
+        && (map.is_some() || backend != "local" || job.resumable || job.pool.is_some())
+    {
         let dest = if job.resumable { dir } else { temp.path() };
         Some(workspace::snapshot(home, dest, job.untracked)?)
     } else {
@@ -165,9 +178,11 @@ pub fn execute(
             fs::write(dir.join("untracked"), "")?
         }
     }
-    let summary = Summary {
+    let mut summary = Summary {
         input: snapshot.as_ref().map(|s| s.manifest.digest.clone()),
         id,
+        pool: job.pool.clone(),
+        pool_id: None,
         backend: backend.into(),
         jobs,
         workers,
@@ -179,9 +194,18 @@ pub fn execute(
         elapsed_ms: None,
     };
     let recipe = Recipe::save(dir, job, map.is_some(), snapshot.as_ref())?;
+    let allocation = allocate(home, &mut summary, jobs)?;
     let dir = run.keep();
     let pending = (0..jobs).collect::<Vec<_>>();
-    drive(&dir, summary, recipe, snapshot, &pending, start, json)
+    Session {
+        summary,
+        recipe,
+        snapshot,
+        pending,
+        allocation,
+        start,
+    }
+    .drive(&dir, json)
 }
 
 pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
@@ -199,6 +223,7 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
         show(&dir, json)?;
         return Ok(0);
     }
+    let allocation = allocate(home, &mut summary, pending.len())?;
     if dir.join("stop").try_exists()? {
         fs::remove_file(dir.join("stop"))?;
     }
@@ -207,81 +232,119 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
     summary.exit = None;
     summary.elapsed_ms = None;
     summary.reused = summary.jobs - pending.len();
-    drive(&dir, summary, recipe, snapshot, &pending, start, json)
+    Session {
+        summary,
+        recipe,
+        snapshot,
+        pending,
+        allocation,
+        start,
+    }
+    .drive(&dir, json)
 }
 
-fn drive(
-    dir: &Path,
-    mut summary: Summary,
+fn allocate(home: &Path, summary: &mut Summary, pending: usize) -> Result<Option<Allocation>> {
+    let Some(name) = &summary.pool else {
+        return Ok(None);
+    };
+    if pending == 0 {
+        return Ok(None);
+    }
+    let pool = pool::acquire(home, name, summary.workers.min(pending))?;
+    ensure!(
+        summary.pool_id.as_ref().is_none_or(|id| id == &pool.id),
+        "pool {name} was replaced, start a new run"
+    );
+    summary.backend.clone_from(&pool.backend);
+    summary.pool_id = Some(pool.id.clone());
+    summary.workers = pool.slots.len();
+    Ok(Some(pool))
+}
+
+struct Session {
+    summary: Summary,
     recipe: Recipe,
     snapshot: Option<workspace::Snapshot>,
-    pending: &[usize],
+    pending: Vec<usize>,
+    allocation: Option<Allocation>,
     start: Instant,
-    json: bool,
-) -> Result<u8> {
-    ctrlc::set_handler(|| process::INTERRUPTED.store(true, Ordering::Relaxed))?;
-    let workers = summary.workers.min(pending.len());
-    summary.save(dir)?;
-    eprintln!(
-        "burst {} · {} · {} task(s) on {workers} worker(s) · {} reused",
-        summary.id,
-        summary.backend,
-        pending.len(),
-        summary.reused
-    );
-    let job = &recipe.job;
-    if job.detach {
-        use std::io::Write;
-        println!("{}", summary.id);
-        std::io::stdout().flush()?;
-    }
-    let batch = Batch {
-        job,
-        run: dir,
-        snapshot: snapshot.as_ref(),
-        pending,
-        pass: summary.pass,
-        next: AtomicUsize::new(0),
-        halted: AtomicBool::new(false),
-        map: recipe.map,
-        stream: !recipe.map && !json && !job.detach,
-    };
+}
 
-    let mut exit = 0;
-    let batch = &batch;
-    thread::scope(|scope| {
-        let mut threads = Vec::with_capacity(workers);
-        let mut first = 0;
-        if job.canary && workers > 0 {
-            let (tx, rx) = std::sync::mpsc::channel();
-            threads.push(scope.spawn(move || batch.worker(0, Some(tx))));
-            first = if rx.recv().is_ok() { 1 } else { workers };
+impl Session {
+    fn drive(self, dir: &Path, json: bool) -> Result<u8> {
+        let Self {
+            mut summary,
+            recipe,
+            snapshot,
+            pending,
+            allocation,
+            start,
+        } = self;
+        ctrlc::set_handler(|| process::INTERRUPTED.store(true, Ordering::Relaxed))?;
+        let workers = summary.workers.min(pending.len());
+        summary.save(dir)?;
+        eprintln!(
+            "burst {} · {} · {} task(s) on {workers} worker(s) · {} reused",
+            summary.id,
+            summary.backend,
+            pending.len(),
+            summary.reused
+        );
+        let job = &recipe.job;
+        if job.detach {
+            use std::io::Write;
+            println!("{}", summary.id);
+            std::io::stdout().flush()?;
         }
-        for n in first..workers {
-            if batch.next.load(Ordering::Relaxed) >= pending.len() {
-                break;
+        let batch = Batch {
+            job,
+            slots: allocation.as_ref().map_or(&[], |a| a.slots.as_slice()),
+            run: dir,
+            snapshot: snapshot.as_ref(),
+            pending: &pending,
+            pass: summary.pass,
+            next: AtomicUsize::new(0),
+            halted: AtomicBool::new(false),
+            map: recipe.map,
+            stream: !recipe.map && !json && !job.detach,
+        };
+
+        let mut exit = 0;
+        let batch = &batch;
+        thread::scope(|scope| {
+            let mut threads = Vec::with_capacity(workers);
+            let mut first = 0;
+            if job.canary && workers > 0 {
+                let (tx, rx) = std::sync::mpsc::channel();
+                threads.push(scope.spawn(move || batch.worker(0, Some(tx))));
+                first = if rx.recv().is_ok() { 1 } else { workers };
             }
-            threads.push(scope.spawn(move || batch.worker(n, None)));
-        }
-        for handle in threads {
-            let code = handle.join().unwrap().unwrap_or_else(|e| {
-                summary.errors.push(format!("{e:#}"));
-                eprintln!("burst: {e:#}");
-                1
-            });
-            if exit == 0 {
-                exit = code
+            for n in first..workers {
+                if batch.next.load(Ordering::Relaxed) >= pending.len() {
+                    break;
+                }
+                threads.push(scope.spawn(move || batch.worker(n, None)));
             }
+            for handle in threads {
+                let code = handle.join().unwrap().unwrap_or_else(|e| {
+                    summary.errors.push(format!("{e:#}"));
+                    eprintln!("burst: {e:#}");
+                    1
+                });
+                if exit == 0 {
+                    exit = code
+                }
+            }
+        });
+        if process::cancelled(dir) {
+            exit = 130
         }
-    });
-    if process::cancelled(dir) {
-        exit = 130
+        summary.exit = Some(exit);
+        summary.elapsed_ms = Some(start.elapsed().as_millis());
+        summary.save(dir)?;
+        if !job.detach && (json || recipe.map) {
+            show(dir, json)?
+        }
+        Ok(exit)
     }
-    summary.exit = Some(exit);
-    summary.elapsed_ms = Some(start.elapsed().as_millis());
-    summary.save(dir)?;
-    if !job.detach && (json || recipe.map) {
-        show(dir, json)?
-    }
-    Ok(exit)
 }

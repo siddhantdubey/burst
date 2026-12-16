@@ -618,3 +618,143 @@ fn detached_runs_return_errors_and_never_require_command_storage() {
         "finished\n"
     );
 }
+
+fn call(p: &Path, args: &[&str], code: i32) -> Value {
+    report(burst(p).args(args).output().unwrap(), code)
+}
+
+fn rejected(p: &Path, args: &[&str], detail: &str) {
+    let out = burst(p).args(args).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && text.contains(detail), "{text}");
+}
+
+#[test]
+fn pool_persists_only_the_explicit_cache_and_holds_exclusive_slots() {
+    let root = repo();
+    let p = root.path();
+    let pool = call(p, &["pool", "create", "build", "--local"], 0);
+    assert_eq!(pool["workers"], 1);
+    rejected(p, &["pool", "create", "build", "--local"], "already exists");
+    rejected(p, &["pool", "create", "../build", "--local"], "pool names");
+    let result = call(
+        p,
+        &[
+            "run",
+            "--pool",
+            "build",
+            "--",
+            "sh",
+            "-ec",
+            r#"mv "input file" "$BURST_CACHE/data"; touch scratch"#,
+        ],
+        0,
+    );
+    assert!(p.join("input file").exists());
+    assert!(!p.join("scratch").exists());
+    assert_eq!(result["pool_id"], pool["id"]);
+    let map = call(
+        p,
+        &[
+            "map",
+            "--pool",
+            "build",
+            "-w",
+            "4",
+            "--",
+            "sh",
+            "-ec",
+            r#"test ! -f scratch; cmp "input file" "$BURST_CACHE/data"; touch scratch"#,
+        ],
+        0,
+    );
+    assert_eq!(map["workers"], 1);
+    assert_eq!(map["completed"], 4);
+    let active = call(
+        p,
+        &["run", "--detach", "--pool", "build", "--", "sleep", "20"],
+        0,
+    );
+    let id = active["id"].as_str().unwrap();
+    assert_eq!(call(p, &["pool", "list"], 0)["busy"], 1);
+    rejected(p, &["pool", "close", "build"], "busy");
+    rejected(p, &["run", "--pool", "build", "--", "true"], "busy");
+    call(p, &["stop", id], 0);
+    call(p, &["wait", id], 130);
+    call(p, &["pool", "close", "build"], 0);
+    assert!(!p.join(".state/pools/build").exists());
+}
+
+#[test]
+fn resumed_jobs_do_not_follow_replaced_pool_names() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    let create = ["pool", "create", "dev", "--local"];
+    call(p, &create, 0);
+    let job = call(
+        p,
+        &[
+            "run",
+            "--resumable",
+            "--pool",
+            "dev",
+            "--empty",
+            "--",
+            "false",
+        ],
+        1,
+    );
+    call(p, &["pool", "close", "dev"], 0);
+    call(p, &create, 0);
+    rejected(p, &["resume", job["id"].as_str().unwrap()], "replaced");
+}
+
+#[cfg(target_os = "linux")]
+fn fake_boat(p: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = p.join("boat");
+    if !bin.exists() {
+        fs::write(&bin, include_str!("fake-boat.sh")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut cmd = burst(p);
+    cmd.env("PATH", format!("{}:/bin:/usr/bin", p.display()));
+    cmd
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn boat_pool_reuses_the_same_worker_until_closed() {
+    let root = repo();
+    let p = root.path();
+    let invoke = |args: &[&str]| report(fake_boat(p).args(args).output().unwrap(), 0);
+    let no_ttl = fake_boat(p)
+        .args(["pool", "create", "dev", "--boat"])
+        .output()
+        .unwrap();
+    assert!(!no_ttl.status.success());
+    assert!(!p.join("calls").exists());
+    invoke(&["pool", "create", "dev", "--boat", "--ttl", "300"]);
+    invoke(&[
+        "run",
+        "--pool",
+        "dev",
+        "--",
+        "sh",
+        "-ec",
+        r#"cp "input file" "$BURST_CACHE/input""#,
+    ]);
+    invoke(&[
+        "run",
+        "--pool",
+        "dev",
+        "--empty",
+        "--",
+        "sh",
+        "-ec",
+        r#"test ! -e "input file"; cat "$BURST_CACHE/input""#,
+    ]);
+    assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\n");
+    invoke(&["pool", "close", "dev"]);
+    assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\nstop\n");
+}
