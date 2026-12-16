@@ -1,4 +1,5 @@
 use crate::{
+    budget::{Reservations, Ticket},
     remote::{self, Remote},
     store,
 };
@@ -17,7 +18,12 @@ pub enum Action {
     /// List worker counts, current occupancy and expiration times
     List,
     /// Remove idle workers, their caches and any associated sandboxes
-    Close { name: String },
+    Close {
+        name: String,
+        /// All Boat workers were already stopped externally. Account their full TTL.
+        #[arg(long)]
+        confirm_stopped: bool,
+    },
 }
 
 #[derive(Args)]
@@ -51,6 +57,8 @@ struct Pool {
     ready: bool,
     expires: Option<u64>,
     hosts: Vec<String>,
+    #[serde(default)]
+    accounted: bool,
 }
 
 pub struct Lease {
@@ -106,6 +114,12 @@ impl Pool {
             self.backend == "boat",
             root,
             dir.join(n.to_string()),
+            self.accounted.then(|| {
+                Ticket::new(
+                    dir.parent().unwrap().parent().unwrap(),
+                    format!("pool-{}-{n}", self.id),
+                )
+            }),
         )?))
     }
 
@@ -134,13 +148,21 @@ impl Pool {
         )
     }
 
-    fn close(&mut self, dir: &Path) -> Result<()> {
+    fn close(&mut self, dir: &Path, confirm_stopped: bool) -> Result<()> {
+        ensure!(
+            !confirm_stopped || self.backend == "boat",
+            "--confirm-stopped only applies to Boat pools"
+        );
         self.ready = false;
         self.save(dir)?;
         while !self.hosts.is_empty() {
             let i = self.hosts.len() - 1;
             if let Some(remote) = self.target(dir, i)? {
-                remote.destroy()?;
+                if confirm_stopped {
+                    remote.confirmed_stopped()?;
+                } else {
+                    remote.destroy()?;
+                }
             }
             self.hosts.pop();
             self.save(dir)?;
@@ -185,7 +207,12 @@ fn create(home: &Path, config: Create) -> Result<serde_json::Value> {
         ready: false,
         expires: config.ttl.map(|ttl| store::now() + ttl),
         hosts: Vec::new(),
+        accounted: config.boat,
     };
+    let budget = config
+        .ttl
+        .map(|ttl| Reservations::reserve(home, format!("pool-{}", pool.id), count, ttl))
+        .transpose()?;
     store::private_dir(&dir)?;
     pool.save(&dir)?;
     let mut setup = || -> Result<()> {
@@ -196,7 +223,8 @@ fn create(home: &Path, config: Create) -> Result<serde_json::Value> {
             let host = if let Some(end) = pool.expires {
                 let remaining = end.saturating_sub(store::now());
                 ensure!(remaining >= 30, "pool expired while starting");
-                remote::provision(config.from.as_deref(), remaining)?
+                let ticket = budget.as_ref().context("missing reservation")?.start(n)?;
+                remote::provision(config.from.as_deref(), remaining, &ticket)?
             } else if config.local {
                 String::new()
             } else {
@@ -212,7 +240,7 @@ fn create(home: &Path, config: Create) -> Result<serde_json::Value> {
         pool.save(&dir)
     };
     if let Err(error) = setup() {
-        if let Err(cleanup) = pool.close(&dir) {
+        if let Err(cleanup) = pool.close(&dir, false) {
             eprintln!(
                 "cleanup failed: {cleanup:#}. Retry with burst pool close {}",
                 pool.name
@@ -258,6 +286,19 @@ pub fn acquire(home: &Path, name: &str, count: usize) -> Result<Allocation> {
     })
 }
 
+pub fn registered(home: &Path, id: &str) -> Result<bool> {
+    let root = home.join("pools");
+    if root.try_exists()? {
+        for entry in fs::read_dir(root)? {
+            let config = entry?.path().join("pool.json");
+            if config.is_file() && store::read::<Pool>(&config)?.id == id {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn dispatch(home: &Path, action: Action, json: bool) -> Result<u8> {
     let results = match action {
         Action::Create(config) => vec![create(home, config)?],
@@ -277,14 +318,17 @@ pub fn dispatch(home: &Path, action: Action, json: bool) -> Result<u8> {
             results.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             results
         }
-        Action::Close { name } => {
+        Action::Close {
+            name,
+            confirm_stopped,
+        } => {
             let dir = path(home, &name)?;
             let _lock = lock(&dir, true)?;
             if !dir.is_dir() {
                 bail!("unknown pool {name}")
             }
             let mut pool: Pool = store::read(&dir.join("pool.json"))?;
-            pool.close(&dir)?;
+            pool.close(&dir, confirm_stopped)?;
             vec![
                 serde_json::json!({"name":name,"state":"closed","workers":0,"busy":0,"backend":pool.backend}),
             ]

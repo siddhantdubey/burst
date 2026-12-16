@@ -1,4 +1,5 @@
 mod background;
+mod budget;
 mod history;
 mod pool;
 mod process;
@@ -26,6 +27,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Set shared limits on paid Boat workers
+    #[command(subcommand)]
+    Budget(budget::Action),
     /// Manage named workers and their caches
     #[command(subcommand)]
     Pool(pool::Action),
@@ -86,6 +90,9 @@ struct Job {
     /// Provision temporary Boat sandboxes
     #[arg(long)]
     boat: bool,
+    /// Override the requested Boat lifetime in seconds
+    #[arg(long,requires="boat",value_parser=clap::value_parser!(u64).range(60..=86400))]
+    ttl: Option<u64>,
     /// Start Boat workers from a saved snapshot
     #[arg(long, requires = "boat")]
     from: Option<String>,
@@ -145,6 +152,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
         nix::unistd::setsid()?;
     }
     match cli.command {
+        Budget(action) => budget::dispatch(&home, action, cli.json),
         Pool(action) => pool::dispatch(&home, action, cli.json),
         Wait { id, timeout } => background::wait(&home, &id, timeout, cli.json),
         Files { untracked } => {

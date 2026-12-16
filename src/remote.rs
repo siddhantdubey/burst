@@ -1,6 +1,7 @@
 mod sync;
 use crate::{
     Job,
+    budget::Ticket,
     process::{self, checked},
     workspace,
 };
@@ -18,6 +19,7 @@ pub use sync::Transfer;
 pub struct Remote {
     host: String,
     boat: bool,
+    ticket: Option<Ticket>,
     root: String,
     socket_dir: PathBuf,
     prepared: bool,
@@ -35,7 +37,7 @@ fn boat(action: &str) -> Command {
     cmd
 }
 
-pub fn provision(from: Option<&str>, ttl: u64) -> Result<String> {
+pub fn provision(from: Option<&str>, ttl: u64, ticket: &Ticket) -> Result<String> {
     let mut cmd = boat("new");
     cmd.args([
         "--no-env",
@@ -44,6 +46,7 @@ pub fn provision(from: Option<&str>, ttl: u64) -> Result<String> {
         "--ttl",
         &ttl.to_string(),
     ]);
+    cmd.arg("--label").arg(ticket.label());
     if let Some(name) = from {
         cmd.arg("--from").arg(name);
     }
@@ -56,6 +59,11 @@ pub fn provision(from: Option<&str>, ttl: u64) -> Result<String> {
             && let Some(id) = event["id"].as_str()
         {
             ensure!(valid_host(id), "invalid sandbox ID");
+            if let Err(e) = ticket.bind(id) {
+                checked(boat("stop").arg(id))
+                    .with_context(|| format!("stop sandbox {id} manually"))?;
+                return Err(e);
+            }
             return Ok(id.into());
         }
     }
@@ -70,13 +78,20 @@ pub fn valid_host(s: &str) -> bool {
 }
 
 impl Remote {
-    pub fn pool(host: &str, boat: bool, root: String, socket_dir: PathBuf) -> Result<Self> {
+    pub fn pool(
+        host: &str,
+        boat: bool,
+        root: String,
+        socket_dir: PathBuf,
+        ticket: Option<Ticket>,
+    ) -> Result<Self> {
         ensure!(
             valid_host(host) && valid_host(&root),
             "invalid pool configuration"
         );
         Ok(Self {
             host: host.into(),
+            ticket,
             socket_dir,
             boat,
             root,
@@ -91,10 +106,31 @@ impl Remote {
         Ok(())
     }
 
+    fn stop(&self) -> Result<Option<f64>> {
+        let usage = checked(boat("usage").args([&self.host, "--json"]));
+        checked(boat("stop").arg(&self.host))
+            .with_context(|| format!("stop sandbox {} manually", self.host))?;
+        let cost = usage
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["dollars"].as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.);
+        if let Some(ticket) = &self.ticket {
+            ticket.finish(cost)?;
+        }
+        Ok(cost)
+    }
+
+    pub fn confirmed_stopped(&self) -> Result<()> {
+        if let Some(ticket) = &self.ticket {
+            ticket.confirmed_stopped()?
+        }
+        Ok(())
+    }
+
     pub fn destroy(&self) -> Result<()> {
         if self.boat {
-            checked(boat("stop").arg(&self.host))
-                .with_context(|| format!("stop sandbox {} manually", self.host))?;
+            self.stop()?;
         } else {
             checked(&mut self.exec(&format!("rm -rf {}", self.root), 30))?;
             self.disconnect();
@@ -109,9 +145,20 @@ impl Remote {
         remote
     }
 
-    pub fn start(job: &Job, worker: usize, pass: usize, run: &Path, ttl: u64) -> Result<Self> {
+    pub fn start(
+        job: &Job,
+        worker: usize,
+        pass: usize,
+        run: &Path,
+        ttl: u64,
+        ticket: Option<Ticket>,
+    ) -> Result<Self> {
         let host = if job.boat {
-            provision(job.from.as_deref(), ttl)?
+            provision(
+                job.from.as_deref(),
+                ttl,
+                ticket.as_ref().context("missing launch reservation")?,
+            )?
         } else {
             job.ssh[worker % job.ssh.len()].clone()
         };
@@ -121,6 +168,7 @@ impl Remote {
             crate::store::private_dir(&socket_dir)?;
         }
         let remote = Self {
+            ticket,
             socket_dir,
             host,
             boat: job.boat,
@@ -132,7 +180,7 @@ impl Remote {
         if remote.boat {
             eprintln!("worker {worker}: {}", remote.host);
             if let Err(e) = fs::write(run.join(format!("worker-{pass}-{worker}")), &remote.host) {
-                checked(boat("stop").arg(&remote.host))?;
+                remote.stop()?;
                 return Err(e.into());
             }
         }
@@ -255,13 +303,7 @@ exit \"$code\"",
 
     pub fn finish(&self, run: &Path, worker: usize, pass: usize) -> Result<()> {
         if self.boat && !self.pooled {
-            let usage = checked(boat("usage").args([&self.host, "--json"]));
-            checked(boat("stop").arg(&self.host))
-                .with_context(|| format!("stop sandbox {} manually", self.host))?;
-            let cost = usage
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v["dollars"].as_f64());
+            let cost = self.stop()?;
             if let Some(cost) = cost {
                 fs::write(run.join(format!("cost-{pass}-{worker}")), cost.to_string())?;
             } else {

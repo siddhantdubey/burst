@@ -86,3 +86,13 @@ pub fn unique_id() -> Result<String> {
         .tempdir()?;
     Ok(temp.path().file_name().unwrap().to_str().unwrap().into())
 }
+
+pub fn save_durable(path: &Path, data: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("missing parent")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut file, data)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}

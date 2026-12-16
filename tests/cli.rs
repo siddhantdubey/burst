@@ -808,3 +808,196 @@ fn warm_sync_handles_path_conflicts_and_does_not_reuse_task_edits() {
     assert_eq!(task("test -e large")["sync"][0]["kind"], "full");
     invoke(&["pool", "close", "sync"]);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_budget_is_atomic_across_processes_and_rejects_partial_batches() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    call(p, &["budget", "set", "--starts", "1"], 0);
+    let rejected = fake_boat(p)
+        .args(["map", "--boat", "--empty", "-w", "2", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(!p.join("calls").exists());
+    let mut children = Vec::new();
+    for _ in 0..12 {
+        children.push(
+            fake_boat(p)
+                .args(["run", "--boat", "--empty", "--", "true"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    let mut starts = 0;
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            starts += 1;
+        } else {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("exceed 1 starts"));
+        }
+    }
+    assert_eq!(starts, 1);
+    assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\nstop\n");
+    let budget = call(p, &["budget", "status"], 0);
+    assert_eq!(budget["starts"], 1);
+    assert_eq!(budget["workers"], 0);
+    assert_eq!(budget["used"]["reported_micros"], 2000);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn shared_budget_reserves_the_ttl_and_charges_for_idle_pools() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let invoke = |args: &[&str]| report(fake_boat(p).args(args).output().unwrap(), 0);
+    let create = ["pool", "create", "p", "--boat", "--ttl", "3600"];
+    invoke(&[
+        "budget",
+        "set",
+        "--usd",
+        "0.039999",
+        "--hourly",
+        "0.03",
+        "--per-start",
+        "0.01",
+    ]);
+    assert!(!fake_boat(p).args(create).output().unwrap().status.success());
+    assert!(!p.join("calls").exists());
+    invoke(&[
+        "budget",
+        "set",
+        "--usd",
+        "0.04",
+        "--hourly",
+        "0.03",
+        "--per-start",
+        "0.01",
+        "--workers",
+        "1",
+        "--seconds",
+        "3600",
+    ]);
+    invoke(&create);
+    let status = invoke(&["budget", "status"]);
+    assert_eq!(status["estimated_usd"], "0.040000");
+    assert_eq!(status["seconds"], 3600);
+    assert_eq!(status["workers"], 1);
+    rejected(p, &["budget", "reset"], "reconcile");
+    assert!(
+        !fake_boat(p)
+            .args(["run", "--boat", "--empty", "--", "true"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    invoke(&["run", "--pool", "p", "--empty", "--", "true"]);
+    invoke(&["pool", "close", "p"]);
+    let status = invoke(&["budget", "status"]);
+    assert_eq!(status["workers"], 0);
+    assert_eq!(status["estimated_usd"], "0.012000");
+    assert_eq!(invoke(&["budget", "reset"])["starts"], 0);
+    let too_long = fake_boat(p)
+        .args(["run", "--boat", "--ttl", "3601", "--empty", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&too_long.stderr).contains("worker-seconds"));
+    assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\nstop\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn canary_and_unknown_exits_cannot_leak_budget_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let status = || call(p, &["budget", "status"], 0);
+    call(p, &["budget", "set", "--workers", "4"], 0);
+    report(
+        fake_boat(p)
+            .args([
+                "map", "--boat", "--empty", "--canary", "-w", "4", "--", "false",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(status()["starts"], 1);
+    assert_eq!(status()["workers"], 0);
+    let output = fake_boat(p)
+        .env("FAKE_BOAT_UNKNOWN", "1")
+        .args(["run", "--boat", "--ttl", "60", "--empty", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let held = status();
+    assert_eq!(held["workers"], 1);
+    let key = held["reservations"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    call(p, &["budget", "reconcile", key, "--confirm-stopped"], 0);
+    assert_eq!(status()["workers"], 0);
+    assert!(status()["seconds"].as_u64().unwrap() >= 61);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pool_cannot_be_reconciled_out_from_under_a_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let invoke = |args: &[&str]| report(fake_boat(p).args(args).output().unwrap(), 0);
+    invoke(&["pool", "create", "vm", "--boat", "--ttl", "600"]);
+    let status = invoke(&["budget", "status"]);
+    let key = status["reservations"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    rejected(
+        p,
+        &["budget", "reconcile", key, "--confirm-stopped"],
+        "close the pool",
+    );
+    invoke(&["pool", "close", "vm", "--confirm-stopped"]);
+    let status = invoke(&["budget", "status"]);
+    assert_eq!(status["seconds"], 600);
+    assert_eq!(status["workers"], 0);
+}
+
+#[test]
+fn budget_rejects_invalid_precisions_and_preserves_existing_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    call(p, &["budget", "set", "--starts", "12"], 0);
+    for money in ["NaN", "1e2", "1.0000001", "-5"] {
+        assert!(
+            !burst(p)
+                .args([
+                    "budget",
+                    "set",
+                    "--usd",
+                    money,
+                    "--hourly",
+                    "1",
+                    "--per-start",
+                    "0"
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let settings = call(p, &["budget", "set", "--seconds", "60"], 0);
+    assert_eq!(settings["limits"]["starts"], 12);
+    assert_eq!(settings["limits"]["seconds"], 60);
+}

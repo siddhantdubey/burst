@@ -1,5 +1,6 @@
 use crate::{
     Job,
+    budget::Reservations,
     history::{Summary, show},
     pool::{self, Allocation, Lease},
     process,
@@ -24,6 +25,8 @@ use std::{
 struct Batch<'a> {
     job: &'a Job,
     slots: &'a [Lease],
+    budget: Option<&'a Reservations>,
+    ttl: u64,
     run: &'a Path,
     snapshot: Option<&'a workspace::Snapshot>,
     pending: &'a [usize],
@@ -44,12 +47,10 @@ impl Batch<'_> {
         let mut remote = if let Some(slot) = slot {
             slot.remote.as_ref().map(|r| r.for_run(self.run, self.pass))
         } else if self.job.boat || !self.job.ssh.is_empty() {
-            let ttl = (self.job.timeout as u64 + 90)
-                .saturating_mul(self.pending.len() as u64)
-                .saturating_mul(1 + u64::from(self.job.retries))
-                .saturating_add(300)
-                .min(86400);
-            Some(Remote::start(self.job, n, self.pass, self.run, ttl)?)
+            let ticket = self.budget.map(|b| b.start(n)).transpose()?;
+            Some(Remote::start(
+                self.job, n, self.pass, self.run, self.ttl, ticket,
+            )?)
         } else {
             None
         };
@@ -201,6 +202,7 @@ pub fn execute(
     };
     let recipe = Recipe::save(dir, job, map.is_some(), snapshot.as_ref())?;
     let allocation = allocate(home, &mut summary, jobs)?;
+    let budget = reserve(home, &recipe.job, &summary, jobs)?;
     let dir = run.keep();
     let pending = (0..jobs).collect::<Vec<_>>();
     Session {
@@ -209,6 +211,7 @@ pub fn execute(
         snapshot,
         pending,
         allocation,
+        budget,
         start,
     }
     .drive(&dir, json)
@@ -229,11 +232,12 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
         show(&dir, json)?;
         return Ok(0);
     }
+    summary.pass += 1;
     let allocation = allocate(home, &mut summary, pending.len())?;
+    let budget = reserve(home, &recipe.job, &summary, pending.len())?;
     if dir.join("stop").try_exists()? {
         fs::remove_file(dir.join("stop"))?;
     }
-    summary.pass += 1;
     summary.errors.clear();
     summary.sync.clear();
     summary.uploaded_bytes = 0;
@@ -246,6 +250,7 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
         snapshot,
         pending,
         allocation,
+        budget,
         start,
     }
     .drive(&dir, json)
@@ -269,12 +274,38 @@ fn allocate(home: &Path, summary: &mut Summary, pending: usize) -> Result<Option
     Ok(Some(pool))
 }
 
+fn reserve(
+    home: &Path,
+    job: &Job,
+    summary: &Summary,
+    pending: usize,
+) -> Result<Option<Reservations>> {
+    if !job.boat || pending == 0 {
+        return Ok(None);
+    }
+    let ttl = job.ttl.unwrap_or_else(|| {
+        (u64::from(job.timeout) + 90)
+            .saturating_mul(pending as u64)
+            .saturating_mul(1 + u64::from(job.retries))
+            .saturating_add(300)
+            .min(86400)
+    });
+    let owner = format!("run-{}-{}", summary.id, summary.pass);
+    Ok(Some(Reservations::reserve(
+        home,
+        owner,
+        summary.workers.min(pending),
+        ttl,
+    )?))
+}
+
 struct Session {
     summary: Summary,
     recipe: Recipe,
     snapshot: Option<workspace::Snapshot>,
     pending: Vec<usize>,
     allocation: Option<Allocation>,
+    budget: Option<Reservations>,
     start: Instant,
 }
 
@@ -286,10 +317,12 @@ impl Session {
             snapshot,
             pending,
             allocation,
+            budget,
             start,
         } = self;
         ctrlc::set_handler(|| process::INTERRUPTED.store(true, Ordering::Relaxed))?;
         let workers = summary.workers.min(pending.len());
+        let job = &recipe.job;
         summary.save(dir)?;
         eprintln!(
             "burst {} · {} · {} task(s) on {workers} worker(s) · {} reused",
@@ -298,7 +331,6 @@ impl Session {
             pending.len(),
             summary.reused
         );
-        let job = &recipe.job;
         if job.detach {
             use std::io::Write;
             println!("{}", summary.id);
@@ -306,6 +338,8 @@ impl Session {
         }
         let batch = Batch {
             job,
+            budget: budget.as_ref(),
+            ttl: budget.as_ref().map_or(0, |b| b.ttl),
             slots: allocation.as_ref().map_or(&[], |a| a.slots.as_slice()),
             run: dir,
             snapshot: snapshot.as_ref(),

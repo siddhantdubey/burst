@@ -6,6 +6,7 @@ case "$1" in
   new)
     test "$2" = --no-env && test "$3" = --no-snapshots
     echo new >> calls
+    if test -n "${FAKE_BOAT_UNKNOWN:-}"; then exit 1; fi
     echo '{"event":"provisioning"}'
     echo '{"event":"ready","id":"test-worker"}'
     ;;
