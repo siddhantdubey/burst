@@ -13,6 +13,8 @@ burst map --ssh buildbox -j 20 -w 4 -- python3 simulate.py --seed '{i}'
 burst run --boat --from my-snapshot -- cargo bench
 ```
 
+Use `burst skill install codex` or `burst skill install claude` for [agent integration](docs/agents.md).
+
 `plan` previews [file-level parallelism](docs/planning.md) for pytest, Node tests and custom file patterns. `auto` runs the plan.
 
 `-j` sets the task count and `-w` limits parallel workers. Each task gets a zero-based `BURST_INDEX` and a `BURST_OUT` directory. Write files there to keep them alongside stdout, stderr and the exit code.

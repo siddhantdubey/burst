@@ -1218,3 +1218,61 @@ fn failed_attempts_do_not_train_or_reveal_the_command_in_history() {
     let status = burst(p).arg("status").output().unwrap();
     assert!(!String::from_utf8_lossy(&status.stdout).contains("marker-token"));
 }
+
+#[test]
+fn skill_installation_is_scoped_idempotent_and_preserves_customizations() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        burst(root.path())
+            .env("HOME", home.path())
+            .arg("skill")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let expected = report(invoke(&["show"]), 0);
+    let text = expected["content"].as_str().unwrap();
+    assert_eq!(text, include_str!("../skills/burst/SKILL.md"));
+    for (agent, folder) in [("codex", ".agents"), ("claude", ".claude")] {
+        let path = home.path().join(folder).join("skills/burst/SKILL.md");
+        assert_eq!(
+            report(invoke(&["install", agent, "--check"]), 1)["state"],
+            "missing"
+        );
+        assert!(!path.exists());
+        assert_eq!(report(invoke(&["install", agent]), 0)["state"], "installed");
+        assert_eq!(
+            report(invoke(&["install", agent, "--check"]), 0)["state"],
+            "current"
+        );
+        assert_eq!(report(invoke(&["install", agent]), 0)["state"], "current");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        fs::write(&path, "local edits").unwrap();
+        assert!(!invoke(&["install", agent]).status.success());
+        assert_eq!(
+            report(invoke(&["install", agent, "--check"]), 1)["state"],
+            "modified"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "local edits");
+        report(invoke(&["install", agent, "--project"]), 0);
+        assert_eq!(
+            fs::read_to_string(root.path().join(folder).join("skills/burst/SKILL.md")).unwrap(),
+            text
+        );
+    }
+    assert!(!root.path().join(".state").exists());
+}
+
+#[test]
+fn skill_install_does_not_write_through_a_project_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    symlink(target.path(), root.path().join(".agents")).unwrap();
+    rejected(
+        root.path(),
+        &["skill", "install", "codex", "--project"],
+        "symlink",
+    );
+    assert!(!target.path().join("skills").exists());
+}

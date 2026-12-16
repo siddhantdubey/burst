@@ -7,6 +7,7 @@ mod process;
 mod recovery;
 mod remote;
 mod run;
+mod skill;
 mod store;
 mod task;
 mod timing;
@@ -33,6 +34,9 @@ enum Action {
     Plan(plan::Options),
     /// Run discovered tests or one command per matching file
     Auto(plan::Options),
+    /// Inspect or install the Codex and Claude Code skill
+    #[command(subcommand)]
+    Skill(skill::Action),
     /// Set shared limits on paid Boat workers
     #[command(subcommand)]
     Budget(budget::Action),
@@ -152,6 +156,9 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<u8> {
     use Action::*;
+    if let Skill(action) = cli.command {
+        return skill::dispatch(action, cli.json);
+    }
     let home = store::home()?;
     if matches!(&cli.command, Run(job) | Map{job, ..} | Auto(plan::Options{job,..}) if job.detach) {
         if !cli.driver {
