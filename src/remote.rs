@@ -6,7 +6,12 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 pub use sync::Transfer;
 
 #[derive(Clone)]
@@ -14,6 +19,7 @@ pub struct Remote {
     host: String,
     boat: bool,
     root: String,
+    socket_dir: PathBuf,
     prepared: bool,
     cached_source: bool,
     pooled: bool,
@@ -64,13 +70,14 @@ pub fn valid_host(s: &str) -> bool {
 }
 
 impl Remote {
-    pub fn pool(host: &str, boat: bool, root: String) -> Result<Self> {
+    pub fn pool(host: &str, boat: bool, root: String, socket_dir: PathBuf) -> Result<Self> {
         ensure!(
             valid_host(host) && valid_host(&root),
             "invalid pool configuration"
         );
         Ok(Self {
             host: host.into(),
+            socket_dir,
             boat,
             root,
             prepared: false,
@@ -90,6 +97,7 @@ impl Remote {
                 .with_context(|| format!("stop sandbox {} manually", self.host))?;
         } else {
             checked(&mut self.exec(&format!("rm -rf {}", self.root), 30))?;
+            self.disconnect();
         }
         Ok(())
     }
@@ -108,7 +116,12 @@ impl Remote {
             job.ssh[worker % job.ssh.len()].clone()
         };
         let id = run.file_name().unwrap().to_str().unwrap();
+        let socket_dir = run.join(format!("ssh-{pass}-{worker}"));
+        if !job.boat {
+            crate::store::private_dir(&socket_dir)?;
+        }
         let remote = Self {
+            socket_dir,
             host,
             boat: job.boat,
             prepared: false,
@@ -126,6 +139,34 @@ impl Remote {
         Ok(remote)
     }
 
+    fn ssh(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command.args([
+            "-oBatchMode=yes",
+            "-oConnectTimeout=15",
+            "-oServerAliveInterval=15",
+            "-oServerAliveCountMax=3",
+        ]);
+        if std::env::var_os("BURST_NO_MUX").is_none() {
+            // Relative to a private slot directory so even a long BURST_HOME fits Unix socket limits.
+            command.current_dir(&self.socket_dir).args([
+                "-oControlMaster=auto",
+                "-oControlPersist=60s",
+                "-oControlPath=./burst-%C",
+            ]);
+        }
+        command
+    }
+
+    fn disconnect(&self) {
+        if std::env::var_os("BURST_NO_MUX").is_none() {
+            let _ = Command::new("ssh")
+                .current_dir(&self.socket_dir)
+                .args(["-oControlPath=./burst-%C", "-O", "exit", &self.host])
+                .output();
+        }
+    }
+
     fn exec(&self, script: &str, timeout: u64) -> Command {
         if self.boat {
             let mut cmd = boat("exec");
@@ -139,14 +180,8 @@ impl Remote {
             ]);
             cmd
         } else {
-            let mut cmd = Command::new("ssh");
-            cmd.args([
-                "-oBatchMode=yes",
-                "-oConnectTimeout=15",
-                "-T",
-                &self.host,
-                script,
-            ]);
+            let mut cmd = self.ssh("ssh");
+            cmd.args(["-T", &self.host, script]);
             cmd
         }
     }
@@ -155,9 +190,7 @@ impl Remote {
         if self.boat {
             boat("scp")
         } else {
-            let mut cmd = Command::new("scp");
-            cmd.args(["-B", "-oConnectTimeout=15"]);
-            cmd
+            self.ssh("scp")
         }
     }
 
@@ -234,8 +267,16 @@ exit \"$code\"",
             } else {
                 eprintln!("worker {worker}: Boat usage unavailable");
             }
-        } else if self.prepared {
-            checked(&mut self.exec(&format!("rm -rf {}", self.root), 30))?;
+        } else {
+            let result = if self.prepared {
+                checked(&mut self.exec(&format!("rm -rf {}", self.root), 30))
+            } else {
+                Ok(String::new())
+            };
+            if !self.pooled {
+                self.disconnect();
+            }
+            result?;
         }
         Ok(())
     }

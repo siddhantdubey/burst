@@ -96,7 +96,7 @@ impl Pool {
         self.expires.is_some_and(|end| end <= store::now())
     }
 
-    fn target(&self, n: usize) -> Result<Option<Remote>> {
+    fn target(&self, dir: &Path, n: usize) -> Result<Option<Remote>> {
         if self.backend == "local" {
             return Ok(None);
         }
@@ -105,6 +105,7 @@ impl Pool {
             &self.hosts[n],
             self.backend == "boat",
             root,
+            dir.join(n.to_string()),
         )?))
     }
 
@@ -138,7 +139,7 @@ impl Pool {
         self.save(dir)?;
         while !self.hosts.is_empty() {
             let i = self.hosts.len() - 1;
-            if let Some(remote) = self.target(i)? {
+            if let Some(remote) = self.target(dir, i)? {
                 remote.destroy()?;
             }
             self.hosts.pop();
@@ -203,7 +204,7 @@ fn create(home: &Path, config: Create) -> Result<serde_json::Value> {
             };
             pool.hosts.push(host);
             pool.save(&dir)?;
-            if let Some(remote) = pool.target(n)? {
+            if let Some(remote) = pool.target(&dir, n)? {
                 remote.initialize()?;
             }
         }
@@ -242,7 +243,7 @@ pub fn acquire(home: &Path, name: &str, count: usize) -> Result<Allocation> {
             Ok(()) => slots.push(Lease {
                 _lock: file,
                 dir: slot,
-                remote: pool.target(n)?,
+                remote: pool.target(&dir, n)?,
             }),
             Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Error(e)) => return Err(e.into()),

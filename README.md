@@ -42,7 +42,7 @@ burst pool close build                         # deletes caches
 
 `burst pool create vm --boat --from my-snapshot --ttl 900` starts paid workers immediately. Close them when finished. TTL is in seconds.
 
-Requires Unix and Git for snapshots. Remote workers need tar and GNU timeout. SSH uses your OpenSSH config. Boat uses the signed-in Boat CLI and incurs usage charges. Cancellation is best effort remotely. Detached jobs still need the local machine running.
+Requires Unix and Git for snapshots. Remote workers need tar and GNU timeout. SSH uses your OpenSSH config and reuses a private connection for up to 60 idle seconds. Set `BURST_NO_MUX=1` to disable Burst’s connection sharing. See the [SSH benchmark](bench/ssh.py). Boat uses the signed-in Boat CLI and incurs usage charges. Cancellation is best effort remotely. Detached jobs still need the local machine running.
 
 Use `--json` for scripting and `--timeout` for a per-task limit in seconds. Results stay under `~/.burst` or `BURST_HOME`.
 
