@@ -1276,3 +1276,32 @@ fn skill_install_does_not_write_through_a_project_symlink() {
     );
     assert!(!target.path().join("skills").exists());
 }
+
+#[test]
+fn changed_file_hashes_still_verify_legacy_snapshots() {
+    use sha2::{Digest, Sha256};
+    let root = repo();
+    let p = root.path();
+    let run = call(p, &["map", "-j", "1", "--", "true"], 0);
+    let id = run["id"].as_str().unwrap();
+    let file = p.join(".state").join(id).join("input.json");
+    let mut previous: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut entries = Vec::new();
+    for (name, frag) in previous["files"].as_object_mut().unwrap() {
+        assert!(frag.as_object_mut().unwrap().remove("blake3").is_some());
+        let hash = format!("{:x}", Sha256::digest(fs::read(p.join(name)).unwrap()));
+        frag["sha256"] = hash.clone().into();
+        entries.push(format!(
+            r#""{name}":{{"size":{},"mode":{},"sha256":"{hash}"}}"#,
+            frag["size"], frag["mode"]
+        ));
+    }
+    let legacy = format!("{{{}}}", entries.join(","));
+    let digest = format!("{:x}", Sha256::digest(legacy.as_bytes()));
+    previous["digest"] = digest.clone().into();
+    fs::write(file, serde_json::to_vec(&previous).unwrap()).unwrap();
+    let result = call(p, &["verify", id], 0);
+    assert_eq!(result["current"], digest);
+    fs::write(p.join("input file"), "Modified").unwrap();
+    assert_eq!(call(p, &["verify", id], 1)["matches"], false);
+}

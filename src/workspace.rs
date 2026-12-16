@@ -16,7 +16,15 @@ use std::{
 pub struct Fingerprint {
     size: u64,
     mode: u32,
-    sha256: String,
+    #[serde(flatten)]
+    digest: FileDigest,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum FileDigest {
+    Blake3(String),
+    Sha256(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,13 +40,18 @@ pub struct Snapshot {
 
 struct Input {
     file: File,
-    hash: Sha256,
+    hash: blake3::Hasher,
+    legacy: Option<Sha256>,
 }
 
 impl Read for Input {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(buf)?;
-        self.hash.update(&buf[..n]);
+        if let Some(sha) = &mut self.legacy {
+            sha.update(&buf[..n]);
+        } else {
+            self.hash.update(&buf[..n]);
+        }
         Ok(n)
     }
 }
@@ -98,6 +111,7 @@ fn capture(
     home: &Path,
     untracked: bool,
     mut archive: Option<&mut tar::Builder<BufWriter<File>>>,
+    previous: Option<&Manifest>,
 ) -> Result<Manifest> {
     let mut files = BTreeMap::new();
     for name in paths(home, untracked)? {
@@ -111,7 +125,11 @@ fn capture(
         let mode = before.mode() & 0o777;
         let mut input = Input {
             file,
-            hash: Sha256::new(),
+            hash: blake3::Hasher::new(),
+            legacy: previous
+                .and_then(|m| m.files.get(&name))
+                .filter(|f| matches!(f.digest, FileDigest::Sha256(_)))
+                .map(|_| Sha256::new()),
         };
         if let Some(builder) = &mut archive {
             let mut header = tar::Header::new_gnu();
@@ -128,8 +146,11 @@ fn capture(
                 == (after.ctime(), after.ctime_nsec(), after.len()),
             "{name} changed while building the snapshot; try again"
         );
-        let sha256 = format!("{:x}", input.hash.finalize());
-        files.insert(name, Fingerprint { size, mode, sha256 });
+        let digest = match input.legacy {
+            Some(sha) => FileDigest::Sha256(format!("{:x}", sha.finalize())),
+            None => FileDigest::Blake3(input.hash.finalize().to_string()),
+        };
+        files.insert(name, Fingerprint { size, mode, digest });
     }
     let digest = hash(&serde_json::to_vec(&files)?);
     Ok(Manifest { digest, files })
@@ -142,13 +163,13 @@ pub fn hash(bytes: &[u8]) -> String {
 pub fn snapshot(home: &Path, temp: &Path, untracked: bool) -> Result<Snapshot> {
     let archive = temp.join("source.tar");
     let mut builder = tar::Builder::new(BufWriter::new(File::create(&archive)?));
-    let manifest = capture(home, untracked, Some(&mut builder))?;
+    let manifest = capture(home, untracked, Some(&mut builder), None)?;
     builder.into_inner()?.flush()?;
     Ok(Snapshot { archive, manifest })
 }
 
 pub fn list(home: &Path, untracked: bool, json: bool) -> Result<()> {
-    let manifest = capture(home, untracked, None)?;
+    let manifest = capture(home, untracked, None, None)?;
     if json {
         println!("{}", serde_json::to_string(&manifest)?);
     } else {
@@ -164,7 +185,7 @@ pub fn verify(home: &Path, id: &str, json: bool) -> Result<u8> {
     let dir = store::run_dir(home, id)?;
     let expected: Manifest =
         store::read(&dir.join("input.json")).context("run has no workspace snapshot")?;
-    let current = capture(home, dir.join("untracked").exists(), None)?;
+    let current = capture(home, dir.join("untracked").exists(), None, Some(&expected))?;
     let mut changed = Vec::new();
     for (name, f) in &expected.files {
         if current.files.get(name) != Some(f) {
