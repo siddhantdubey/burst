@@ -108,6 +108,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "globset",
  "ignore",
  "nix",
  "serde",

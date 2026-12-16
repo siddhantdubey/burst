@@ -286,6 +286,31 @@ pub fn acquire(home: &Path, name: &str, count: usize) -> Result<Allocation> {
     })
 }
 
+pub struct Info {
+    pub available: usize,
+    pub backend: String,
+}
+
+pub fn inspect(home: &Path, name: &str) -> Result<Info> {
+    let dir = path(home, name)?;
+    let guard = lock(&dir, false)?;
+    let pool: Pool = store::read(&dir.join("pool.json"))?;
+    let mut available = 0;
+    if !pool.expired() && pool.ready {
+        for n in 0..pool.hosts.len() {
+            let slot = File::open(dir.join(n.to_string()).join("lease"))?;
+            if slot.try_lock().is_ok() {
+                available += 1
+            }
+        }
+    }
+    drop(guard);
+    Ok(Info {
+        available,
+        backend: pool.backend,
+    })
+}
+
 pub fn registered(home: &Path, id: &str) -> Result<bool> {
     let root = home.join("pools");
     if root.try_exists()? {

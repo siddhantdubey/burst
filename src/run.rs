@@ -86,18 +86,17 @@ impl Batch<'_> {
             }
             let dir = self.run.join("tasks").join(index.to_string());
 
-            let args = self
-                .job
-                .command
-                .iter()
-                .map(|a| {
-                    if self.map {
-                        a.replace("{i}", &index.to_string())
-                    } else {
-                        a.clone()
-                    }
-                })
-                .collect();
+            let args = if let Some(plan) = &self.job.plan {
+                plan.arguments(&self.job.command, index)
+            } else if self.map {
+                self.job
+                    .command
+                    .iter()
+                    .map(|arg| arg.replace("{i}", &index.to_string()))
+                    .collect()
+            } else {
+                self.job.command.clone()
+            };
             let mut task = Task {
                 attempt: if self.pass > 1 {
                     recovery::next_attempt(self.run, index, &dir)?
@@ -145,6 +144,7 @@ pub fn execute(
     workers: usize,
     json: bool,
 ) -> Result<u8> {
+    ensure!(!job.command.is_empty(), "supply a command after --");
     ensure!(
         job.ssh.iter().all(|h| remote::valid_host(h)),
         "invalid SSH host"
@@ -178,6 +178,10 @@ pub fn execute(
     let id = dir.file_name().unwrap().to_str().unwrap().to_string();
     let jobs = map.unwrap_or(1);
     if let Some(input) = &snapshot {
+        if let Some(plan) = &job.plan {
+            plan.verify(input)?;
+            store::save(&dir.join("plan.json"), plan)?;
+        }
         store::save(&dir.join("input.json"), &input.manifest)?;
         if job.untracked {
             fs::write(dir.join("untracked"), "")?

@@ -1,6 +1,7 @@
 mod background;
 mod budget;
 mod history;
+mod plan;
 mod pool;
 mod process;
 mod recovery;
@@ -27,6 +28,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Discover independent tasks without running project code or contacting workers
+    Plan(plan::Options),
+    /// Run discovered tests or one command per matching file
+    Auto(plan::Options),
     /// Set shared limits on paid Boat workers
     #[command(subcommand)]
     Budget(budget::Action),
@@ -126,8 +131,10 @@ struct Job {
     /// Also retry remote execution or transfer errors. The command may already have run.
     #[arg(long, requires = "retries")]
     retry_transport: bool,
+    #[arg(skip)]
+    plan: Option<Box<plan::Plan>>,
     /// Program and arguments. Map replaces {i} with the zero-based index.
-    #[arg(required = true, last = true)]
+    #[arg(last = true)]
     command: Vec<String>,
 }
 
@@ -145,13 +152,15 @@ fn main() -> ExitCode {
 fn dispatch(cli: Cli) -> Result<u8> {
     use Action::*;
     let home = store::home()?;
-    if matches!(&cli.command, Run(job) | Map{job, ..} if job.detach) {
+    if matches!(&cli.command, Run(job) | Map{job, ..} | Auto(plan::Options{job,..}) if job.detach) {
         if !cli.driver {
             return background::spawn(&home, cli.json);
         }
         nix::unistd::setsid()?;
     }
     match cli.command {
+        Plan(options) => plan::dispatch(&home, options, false, cli.json),
+        Auto(options) => plan::dispatch(&home, options, true, cli.json),
         Budget(action) => budget::dispatch(&home, action, cli.json),
         Pool(action) => pool::dispatch(&home, action, cli.json),
         Wait { id, timeout } => background::wait(&home, &id, timeout, cli.json),

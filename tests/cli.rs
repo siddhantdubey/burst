@@ -1001,3 +1001,120 @@ fn budget_rejects_invalid_precisions_and_preserves_existing_limits() {
     assert_eq!(settings["limits"]["starts"], 12);
     assert_eq!(settings["limits"]["seconds"], 60);
 }
+
+fn add(p: &Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        let path = p.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    assert!(
+        Command::new("git")
+            .args(["add", "--"])
+            .args(files.iter().map(|x| x.0))
+            .current_dir(p)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn planning_is_offline_and_conservative_about_test_selectors() {
+    let root = repo();
+    let p = root.path();
+    add(
+        p,
+        &[
+            ("test_x.py", ""),
+            ("tests/y_test.py", ""),
+            ("tests/z.py", ""),
+        ],
+    );
+    let py = call(p, &["plan"], 0);
+    assert_eq!(
+        py["files"],
+        serde_json::json!(["test_x.py", "tests/y_test.py"])
+    );
+    let sub = call(
+        p,
+        &["plan", "--", "python3", "-m", "pytest", "-q", "tests"],
+        0,
+    );
+    assert_eq!(sub["files"], serde_json::json!(["tests/y_test.py"]));
+    assert_eq!(
+        sub["command"],
+        serde_json::json!(["python3", "-m", "pytest", "-q", "{file}"])
+    );
+    assert_eq!(
+        call(p, &["plan", "--", "pytest", "-k", "hello"], 0)["kind"],
+        "single"
+    );
+    add(
+        p,
+        &[
+            ("test/core.js", ""),
+            ("node_modules/fake.test.js", ""),
+            ("a.test.mjs", ""),
+            ("test-b.ts", ""),
+        ],
+    );
+    rejected(p, &["plan"], "found Node and pytest");
+    let js = call(p, &["plan", "--", "node", "--test"], 0);
+    assert_eq!(
+        js["files"],
+        serde_json::json!(["a.test.mjs", "test-b.ts", "test/core.js"])
+    );
+    add(p, &[("pytest.ini", "[pytest]\ntestpaths = tests")]);
+    assert_eq!(call(p, &["plan", "--", "pytest"], 0)["kind"], "single");
+    assert_eq!(
+        call(p, &["plan", "--boat", "--", "this-must-never-run"], 0)["kind"],
+        "single"
+    );
+    assert!(burst(p).arg("status").output().unwrap().stdout.is_empty());
+}
+
+#[test]
+fn custom_patterns_preserve_filename_arguments_and_label_failed_tests() {
+    let root = repo();
+    let p = root.path();
+    add(
+        p,
+        &[
+            ("x/input ' $1.data", "a"),
+            ("x/fail.data", "b"),
+            ("x/skip.csv", "c"),
+        ],
+    );
+    let run = call(
+        p,
+        &[
+            "auto",
+            "--each",
+            "x/*.data",
+            "--",
+            "sh",
+            "-c",
+            r#"cat "$1"; test "$1" != ./x/fail.data"#,
+            "sh",
+            "{file}",
+        ],
+        1,
+    );
+    assert_eq!(run["jobs"], 2);
+    assert_eq!(run["failed_files"], serde_json::json!(["x/fail.data"]));
+    let id = run["id"].as_str().unwrap();
+    let ok = call(p, &["logs", id, "1"], 0);
+    assert_eq!(ok["file"], "x/input ' $1.data");
+    assert_eq!(ok["stdout"], "a");
+    rejected(
+        p,
+        &["auto", "--each", "*.abc", "--", "cat", "{file}"],
+        "no snapshot files",
+    );
+    rejected(
+        p,
+        &["auto", "--each", "*", "--", "echo", "input={file}"],
+        "separate argument",
+    );
+}

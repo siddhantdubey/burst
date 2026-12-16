@@ -1,4 +1,4 @@
-use crate::{Action, store};
+use crate::{Action, plan::Plan, store};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -66,12 +66,21 @@ pub fn show(path: &Path, json: bool) -> Result<()> {
         }
     }
     failed.sort_unstable();
+    let plan = store::read::<Plan>(&path.join("plan.json")).ok();
     let state = summary.state(path)?;
     if json {
         let mut value = serde_json::to_value(&summary)?;
         value["state"] = state.into();
         value["completed"] = complete.into();
         value["failed"] = failed.len().into();
+        if let Some(p) = plan {
+            value["kind"] = p.kind.into();
+            value["failed_files"] = failed
+                .iter()
+                .filter_map(|&i| p.files.get(i).cloned())
+                .collect::<Vec<_>>()
+                .into();
+        }
         value["failed_indices"] = failed.into();
         value["path"] = path.join("tasks").display().to_string().into();
         println!("{value}");
@@ -87,6 +96,9 @@ pub fn show(path: &Path, json: bool) -> Result<()> {
             eprintln!("{error}");
         }
         if let Some(index) = failed.first() {
+            if let Some(name) = plan.as_ref().and_then(|p| p.files.get(*index)) {
+                eprintln!("failed: {name}");
+            }
             eprintln!("inspect with: burst logs {} {index}", summary.id)
         }
     }
@@ -163,12 +175,14 @@ fn logs(path: &Path, index: usize, bytes: u64, json: bool) -> Result<()> {
     let stderr = tail(&dir.join("stderr"), bytes)?;
     let error = tail(&dir.join("error"), bytes)?;
     if json {
+        let plan = store::read::<Plan>(&path.join("plan.json")).ok();
+        let file = plan.as_ref().and_then(|p| p.files.get(index));
         let exit = fs::read_to_string(dir.join("exit"))
             .ok()
             .and_then(|s| s.parse::<u8>().ok());
         println!(
             "{}",
-            serde_json::json!({"index":index,"exit":exit,"stdout":String::from_utf8_lossy(&stdout),"stderr":String::from_utf8_lossy(&stderr),"error":String::from_utf8_lossy(&error),"out":dir.join("out")})
+            serde_json::json!({"index":index,"file":file,"exit":exit,"stdout":String::from_utf8_lossy(&stdout),"stderr":String::from_utf8_lossy(&stderr),"error":String::from_utf8_lossy(&error),"out":dir.join("out")})
         );
     } else {
         io::stdout().write_all(&stdout)?;

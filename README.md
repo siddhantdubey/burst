@@ -6,10 +6,14 @@ Run a command once or fan it out across local, SSH, or [Boat](https://boat.dev) 
 cargo install --git https://github.com/siddhantdubey/burst --locked
 
 burst run -- cargo test
+burst plan -- pytest -q
+burst auto -w 4 -- pytest -q
 burst map --empty -j 8 -w 2 -- echo 'job {i}'
 burst map --ssh buildbox -j 20 -w 4 -- python3 simulate.py --seed '{i}'
 burst run --boat --from my-snapshot -- cargo bench
 ```
+
+`plan` previews [file-level parallelism](docs/planning.md) for pytest, Node tests and custom file patterns. `auto` runs the plan.
 
 `-j` sets the task count and `-w` limits parallel workers. Each task gets a zero-based `BURST_INDEX` and a `BURST_OUT` directory. Write files there to keep them alongside stdout, stderr and the exit code.
 

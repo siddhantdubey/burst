@@ -14,6 +14,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
+globset = "0.4"
 ignore = "0.4"
 nix = { version = "0.32", features = ["signal"] }
 serde = { version = "1", features = ["derive"] }
