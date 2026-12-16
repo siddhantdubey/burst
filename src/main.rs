@@ -2,6 +2,7 @@ mod history;
 mod process;
 mod remote;
 mod run;
+mod store;
 mod workspace;
 
 use anyhow::{Result, ensure};
@@ -32,6 +33,14 @@ enum Action {
     },
     /// Show this user's recent runs, or details for one run
     Status { id: Option<String> },
+    /// Read the tail of one task's stdout and stderr
+    Logs {
+        id: String,
+        #[arg(default_value_t = 0)]
+        index: usize,
+        #[arg(long, default_value_t = 16384, help = "Maximum bytes per stream")]
+        bytes: u64,
+    },
     /// Request cancellation of a running batch
     Stop { id: String },
     /// Print the directory containing per-task outputs
@@ -78,7 +87,7 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<u8> {
     use Action::*;
-    let home = history::home()?;
+    let home = store::home()?;
     match cli.command {
         Run(job) => run::execute(&home, job, None, 1, cli.json),
         Map { jobs, workers, job } => {

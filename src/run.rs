@@ -3,7 +3,7 @@ use crate::{
     history::{Summary, show},
     process,
     remote::{self, Remote},
-    workspace,
+    store, workspace,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -131,7 +131,7 @@ impl Batch<'_> {
             if let Err(e) = &result {
                 fs::write(dir.join("error"), format!("{e:#}"))?
             }
-            fs::write(dir.join("exit"), result.as_ref().unwrap_or(&1).to_string())?;
+            store::write(&dir.join("exit"), result.as_ref().unwrap_or(&1).to_string())?;
             let code = result?;
             if code != 0 {
                 eprintln!("task {index} exited {code}: {}", dir.display());

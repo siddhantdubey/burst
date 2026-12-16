@@ -15,6 +15,7 @@ burst run --boat --from my-snapshot -- cargo bench
 
 ```sh
 burst status
+burst logs <id> 3      # tail task 3
 burst collect <id>     # print the local results directory
 burst stop <id>        # request cancellation
 burst costs <id>       # reported Boat usage

@@ -1,21 +1,11 @@
-use crate::Action;
-use anyhow::{Context, Result, ensure};
+use crate::{Action, store};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
-    path::{Path, PathBuf},
+    fs,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
 };
-
-pub fn home() -> Result<PathBuf> {
-    let path = match env::var_os("BURST_HOME") {
-        Some(path) => PathBuf::from(path),
-        None => {
-            PathBuf::from(env::var_os("HOME").context("set BURST_HOME or HOME")?).join(".burst")
-        }
-    };
-    fs::create_dir_all(&path)?;
-    path.canonicalize().map_err(Into::into)
-}
 
 #[derive(Serialize, Deserialize)]
 pub struct Summary {
@@ -29,44 +19,138 @@ pub struct Summary {
 
 impl Summary {
     pub fn save(&self, path: &Path) -> Result<()> {
-        fs::write(path.join("new.json"), serde_json::to_vec(self)?)?;
-        fs::rename(path.join("new.json"), path.join("run.json"))?;
-        Ok(())
+        store::save(&path.join("run.json"), self)
+    }
+
+    fn state(&self, path: &Path) -> Result<&'static str> {
+        Ok(match self.exit {
+            Some(0) => "done",
+            Some(130) => "cancelled",
+            Some(_) => "failed",
+            None if fs::File::open(path.join("active"))?.try_lock().is_ok() => "interrupted",
+            None if path.join("stop").exists() => "stopping",
+            None => "running",
+        })
     }
 }
 
 pub fn show(path: &Path, json: bool) -> Result<()> {
-    let summary: Summary = serde_json::from_slice(&fs::read(path.join("run.json"))?)?;
+    let summary: Summary = store::read(&path.join("run.json"))?;
     let mut complete = 0;
-    let mut failed = 0;
+    let mut failed = Vec::new();
     for dir in fs::read_dir(path.join("tasks"))? {
-        if let Ok(value) = fs::read_to_string(dir?.path().join("exit")) {
+        let dir = dir?;
+        let Ok(index) = dir.file_name().to_string_lossy().parse::<usize>() else {
+            continue;
+        };
+        if let Ok(value) = fs::read_to_string(dir.path().join("exit")) {
             complete += 1;
             if value != "0" {
-                failed += 1
+                failed.push(index)
             }
         }
     }
-    let state = match summary.exit {
-        Some(0) => "done",
-        Some(130) => "cancelled",
-        Some(_) => "failed",
-        None if fs::File::open(path.join("active"))?.try_lock().is_ok() => "interrupted",
-        None if path.join("stop").exists() => "stopping",
-        None => "running",
-    };
+    failed.sort_unstable();
+    let state = summary.state(path)?;
     if json {
         let mut value = serde_json::to_value(&summary)?;
         value["state"] = state.into();
         value["completed"] = complete.into();
-        value["failed"] = failed.into();
+        value["failed"] = failed.len().into();
+        value["failed_indices"] = failed.into();
         value["path"] = path.join("tasks").display().to_string().into();
         println!("{value}");
     } else {
         println!(
-            "{}  {}  {state}  {complete}/{}  {failed} failed",
-            summary.id, summary.backend, summary.jobs
+            "{}  {}  {state}  {complete}/{}  {} failed",
+            summary.id,
+            summary.backend,
+            summary.jobs,
+            failed.len()
         );
+        if let Some(index) = failed.first() {
+            eprintln!("inspect with: burst logs {} {index}", summary.id)
+        }
+    }
+    Ok(())
+}
+
+fn recent(home: &Path, json: bool) -> Result<()> {
+    let mut runs = Vec::new();
+    for entry in fs::read_dir(home)? {
+        let path = entry?.path();
+        let file = path.join("run.json");
+        if file.is_file() {
+            runs.push((file.metadata()?.modified()?, path))
+        }
+    }
+    runs.sort_unstable();
+    for (_, dir) in runs.iter().rev().take(20) {
+        show(dir, json)?
+    }
+    Ok(())
+}
+
+fn costs(path: &Path, summary: &Summary, json: bool) -> Result<()> {
+    ensure!(
+        summary.backend == "boat",
+        "cost reporting is only available for Boat"
+    );
+    let mut total = 0.;
+    let mut reports = 0;
+    for n in 0..summary.workers {
+        if let Ok(raw) = fs::read_to_string(path.join(format!("cost-{n}"))) {
+            total += raw.parse::<f64>()?;
+            reports += 1;
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"dollars":total,"reported":reports,"workers":summary.workers})
+        )
+    } else {
+        println!(
+            "${total:.6} ({reports}/{} workers reported)",
+            summary.workers
+        )
+    }
+    Ok(())
+}
+
+fn tail(path: &Path, bytes: u64) -> Result<Vec<u8>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(bytes)))?;
+    let mut data = Vec::new();
+    file.take(bytes).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+fn logs(path: &Path, index: usize, bytes: u64, json: bool) -> Result<()> {
+    let dir = path.join("tasks").join(index.to_string());
+    ensure!(dir.is_dir(), "task {index} has not started");
+    let stdout = tail(&dir.join("stdout"), bytes)?;
+    let stderr = tail(&dir.join("stderr"), bytes)?;
+    let error = tail(&dir.join("error"), bytes)?;
+    if json {
+        let exit = fs::read_to_string(dir.join("exit"))
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok());
+        println!(
+            "{}",
+            serde_json::json!({"index":index,"exit":exit,"stdout":String::from_utf8_lossy(&stdout),"stderr":String::from_utf8_lossy(&stderr),"error":String::from_utf8_lossy(&error),"out":dir.join("out")})
+        );
+    } else {
+        io::stdout().write_all(&stdout)?;
+        io::stderr().write_all(&stderr)?;
+        if !error.is_empty() {
+            eprintln!("{}", String::from_utf8_lossy(&error))
+        }
     }
     Ok(())
 }
@@ -74,34 +158,20 @@ pub fn show(path: &Path, json: bool) -> Result<()> {
 pub fn inspect(home: &Path, action: Action, json: bool) -> Result<()> {
     use Action::*;
     let id = match &action {
-        Status { id: None } => {
-            let mut runs = Vec::new();
-            for entry in fs::read_dir(home)? {
-                let path = entry?.path();
-                let file = path.join("run.json");
-                if file.is_file() {
-                    runs.push((file.metadata()?.modified()?, path))
-                }
-            }
-            runs.sort_unstable();
-            for (_, dir) in runs.iter().rev().take(20) {
-                show(dir, json)?
-            }
-            return Ok(());
+        Status { id: None } => return recent(home, json),
+        Status { id: Some(id) } | Stop { id } | Collect { id } | Costs { id } | Logs { id, .. } => {
+            id
         }
-        Status { id: Some(id) } | Stop { id } | Collect { id } | Costs { id } => id,
         _ => unreachable!(),
     };
-    ensure!(
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()),
-        "invalid run ID"
-    );
-    let path = home.join(id);
-    let summary: Summary =
-        serde_json::from_slice(&fs::read(path.join("run.json")).context("unknown run")?)?;
+    let path = store::run_dir(home, id)?;
     match action {
         Stop { .. } => {
-            ensure!(summary.exit.is_none(), "run already finished");
+            let summary: Summary = store::read(&path.join("run.json"))?;
+            ensure!(
+                matches!(summary.state(&path)?, "running" | "stopping"),
+                "run is no longer active"
+            );
             fs::write(path.join("stop"), "")?;
             show(&path, json)
         }
@@ -114,32 +184,8 @@ pub fn inspect(home: &Path, action: Action, json: bool) -> Result<()> {
             }
             Ok(())
         }
-        Costs { .. } => {
-            let mut total = 0.;
-            let mut reports = 0;
-            for n in 0..summary.workers {
-                if let Ok(raw) = fs::read_to_string(path.join(format!("cost-{n}"))) {
-                    total += raw.parse::<f64>()?;
-                    reports += 1;
-                }
-            }
-            ensure!(
-                summary.backend == "boat",
-                "cost reporting is only available for Boat"
-            );
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"dollars":total,"reported":reports,"workers":summary.workers})
-                )
-            } else {
-                println!(
-                    "${total:.6} ({reports}/{} workers reported)",
-                    summary.workers
-                )
-            }
-            Ok(())
-        }
+        Logs { index, bytes, .. } => logs(&path, index, bytes, json),
+        Costs { .. } => costs(&path, &store::read(&path.join("run.json"))?, json),
         _ => show(&path, json),
     }
 }

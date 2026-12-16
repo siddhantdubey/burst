@@ -239,3 +239,44 @@ fn boat_reuses_workers_and_stops_after_failure() {
     );
     assert_eq!(costs["dollars"], 0.002);
 }
+
+#[test]
+fn logs_are_bounded_and_status_identifies_failed_tasks() {
+    let root = tempfile::tempdir().unwrap();
+    let run = report(
+        burst(root.path())
+            .args([
+                "map",
+                "--empty",
+                "-j",
+                "4",
+                "--",
+                "sh",
+                "-c",
+                "echo task-{i}; echo test >&2; test {i} -lt 2",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(run["failed_indices"], serde_json::json!([2, 3]));
+    let id = run["id"].as_str().unwrap();
+    let logs = report(
+        burst(root.path())
+            .args(["logs", id, "3", "--bytes", "3"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(logs["stdout"], "-3\n");
+    assert_eq!(logs["stderr"], "st\n");
+    assert_eq!(logs["exit"], 1);
+    assert!(
+        !burst(root.path())
+            .args(["logs", "../outside"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
