@@ -17,6 +17,10 @@ pub struct Summary {
     pub jobs: usize,
     pub workers: usize,
     #[serde(default)]
+    pub sync: Vec<crate::remote::Transfer>,
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    #[serde(default)]
     pub resumable: bool,
     #[serde(default)]
     pub reused: usize,

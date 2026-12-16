@@ -14,6 +14,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::Path,
+    sync::Mutex,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::mpsc::Sender,
     thread,
@@ -27,6 +28,7 @@ struct Batch<'a> {
     snapshot: Option<&'a workspace::Snapshot>,
     pending: &'a [usize],
     pass: usize,
+    transfers: Mutex<Vec<remote::Transfer>>,
     next: AtomicUsize,
     halted: AtomicBool,
     map: bool,
@@ -64,8 +66,10 @@ impl Batch<'_> {
         slot: Option<&Lease>,
         mut gate: Option<Sender<()>>,
     ) -> Result<u8> {
-        if let Some(remote) = &mut remote {
-            remote.prepare(self.snapshot.map(|s| s.archive.as_path()))?
+        if let Some(remote) = &mut remote
+            && let Some(report) = remote.prepare(self.snapshot, slot.map(|s| s.dir.as_path()))?
+        {
+            self.transfers.lock().unwrap().push(report);
         }
         let mut exit = 0;
         loop {
@@ -186,6 +190,8 @@ pub fn execute(
         backend: backend.into(),
         jobs,
         workers,
+        sync: Vec::new(),
+        uploaded_bytes: 0,
         resumable: job.resumable,
         errors: Vec::new(),
         pass: 1,
@@ -229,6 +235,8 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
     }
     summary.pass += 1;
     summary.errors.clear();
+    summary.sync.clear();
+    summary.uploaded_bytes = 0;
     summary.exit = None;
     summary.elapsed_ms = None;
     summary.reused = summary.jobs - pending.len();
@@ -303,6 +311,7 @@ impl Session {
             snapshot: snapshot.as_ref(),
             pending: &pending,
             pass: summary.pass,
+            transfers: Mutex::new(Vec::new()),
             next: AtomicUsize::new(0),
             halted: AtomicBool::new(false),
             map: recipe.map,
@@ -339,6 +348,8 @@ impl Session {
         if process::cancelled(dir) {
             exit = 130
         }
+        summary.sync = std::mem::take(&mut *batch.transfers.lock().unwrap());
+        summary.uploaded_bytes = summary.sync.iter().map(|r| r.bytes).sum();
         summary.exit = Some(exit);
         summary.elapsed_ms = Some(start.elapsed().as_millis());
         summary.save(dir)?;

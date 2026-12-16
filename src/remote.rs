@@ -1,3 +1,4 @@
+mod sync;
 use crate::{
     Job,
     process::{self, checked},
@@ -6,6 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command, time::Duration};
+pub use sync::Transfer;
 
 #[derive(Clone)]
 pub struct Remote {
@@ -13,6 +15,7 @@ pub struct Remote {
     boat: bool,
     root: String,
     prepared: bool,
+    cached_source: bool,
     pooled: bool,
 }
 
@@ -71,6 +74,7 @@ impl Remote {
             boat,
             root,
             prepared: false,
+            cached_source: false,
             pooled: true,
         })
     }
@@ -108,6 +112,7 @@ impl Remote {
             host,
             boat: job.boat,
             prepared: false,
+            cached_source: false,
             pooled: false,
             root: format!(".burst-{id}-{pass}-{worker}"),
         };
@@ -161,16 +166,6 @@ impl Remote {
         format!("{}:{prefix}{}/{file}", self.host, self.root)
     }
 
-    pub fn prepare(&mut self, archive: Option<&Path>) -> Result<()> {
-        checked(&mut self.exec(&format!("mkdir -m 700 {}", self.root), 30))?;
-        self.prepared = true;
-        if let Some(archive) = archive {
-            checked(self.scp().arg(archive).arg(self.path("source.tar")))
-                .context("uploading workspace")?;
-        }
-        Ok(())
-    }
-
     pub fn task(&self, task: &crate::task::Task) -> Result<u8> {
         let args = task
             .args
@@ -187,13 +182,18 @@ cd {root}
 {cache}
 mkdir work-{index}-{attempt} out-{index}-{attempt}
 export BURST_INDEX={index} BURST_ATTEMPT={attempt} BURST_OUT=\"$PWD/out-{index}-{attempt}\"
-if test -f source.tar; then tar -xf source.tar -C work-{index}-{attempt}; fi
+if {cached_source}; then
+    cp -a ../source/. work-{index}-{attempt}/
+elif test -f source.tar; then
+    tar -xf source.tar -C work-{index}-{attempt}
+fi
 code=0
 (cd work-{index}-{attempt} && timeout -k 3 {timeout} {args}) || code=$?
 tar -cf result-{index}-{attempt}.tar -C out-{index}-{attempt} .
 rm -rf work-{index}-{attempt} out-{index}-{attempt}
 exit \"$code\"",
             root = self.root,
+            cached_source = self.cached_source,
             cache = if self.pooled {
                 r#"export BURST_CACHE="$PWD/../cache""#
             } else {

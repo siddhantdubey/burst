@@ -758,3 +758,53 @@ fn boat_pool_reuses_the_same_worker_until_closed() {
     invoke(&["pool", "close", "dev"]);
     assert_eq!(fs::read_to_string(p.join("calls")).unwrap(), "new\nstop\n");
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn warm_sync_handles_path_conflicts_and_does_not_reuse_task_edits() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = repo();
+    let p = root.path();
+    let invoke = |args: &[&str]| report(fake_boat(p).args(args).output().unwrap(), 0);
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(p)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    fs::write(p.join("large"), vec![0; 1024 * 1024]).unwrap();
+    fs::write(p.join("a"), "before").unwrap();
+    fs::write(p.join("-weird'\npath"), "odd").unwrap();
+    fs::create_dir(p.join("b")).unwrap();
+    fs::write(p.join("b/sub"), "old").unwrap();
+    git(&["add", "--", "large", "a", "b", "-weird'\npath"]);
+    let pool = invoke(&["pool", "create", "sync", "--boat", "--ttl", "300"]);
+    let task = |script: &str| invoke(&["run", "--pool", "sync", "--", "sh", "-ec", script]);
+    let cold = task("test -e large; test -f b/sub; echo changed > a");
+    assert_eq!(cold["sync"][0]["kind"], "full");
+    let hot = task("grep before a");
+    assert_eq!(hot["uploaded_bytes"], 0);
+    fs::remove_file(p.join("a")).unwrap();
+    fs::create_dir(p.join("a")).unwrap();
+    fs::write(p.join("a/sub"), "nested").unwrap();
+    fs::remove_dir_all(p.join("b")).unwrap();
+    fs::write(p.join("b"), "flat").unwrap();
+    fs::remove_file(p.join("-weird'\npath")).unwrap();
+    fs::set_permissions(p.join("input file"), fs::Permissions::from_mode(0o755)).unwrap();
+    git(&["add", "-A", "--", "a", "b"]);
+    let patch = task(
+        r#"test -x "input file"; grep nested a/sub; grep flat b; test "$(find . -type f | wc -l)" = 5"#,
+    );
+    assert_eq!(patch["sync"][0]["kind"], "delta");
+    assert!(patch["uploaded_bytes"].as_u64().unwrap() < 8192);
+    assert_eq!(patch["sync"][0]["files"], 3);
+    let remote = p.join(format!(".burst-pool-{}-0", pool["id"].as_str().unwrap()));
+    fs::remove_file(remote.join("digest")).unwrap();
+    fs::remove_file(remote.join("source/large")).unwrap();
+    assert_eq!(task("test -e large")["sync"][0]["kind"], "full");
+    invoke(&["pool", "close", "sync"]);
+}

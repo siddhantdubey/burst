@@ -31,7 +31,7 @@ For repeatable batches, `--resumable` keeps the original arguments and snapshot 
 
 Local `run` uses your current directory unless isolated with `--empty` or `--resumable`. Maps and remote runs snapshot tracked files below it, including unstaged edits. Use `--untracked` to include non-ignored extras or `--empty` to skip the snapshot. A .burstignore file in the working directory applies Git-style exclusions. Each task gets a fresh copy. Use trusted code and hosts. Check what you upload. Symlinks and submodules are unsupported.
 
-Named pools keep a private `BURST_CACHE` directory per worker across runs. Tasks still get fresh workspaces. Pick a separate pool for each trust boundary. Busy slots stay leased to the current run.
+Named pools keep a private `BURST_CACHE` directory per worker across runs. Tasks still get fresh workspaces. Pick a separate pool for each trust boundary. Busy slots stay leased to the current run. A remote slot receives only changed files after its initial upload. The JSON summary reports source archive bytes in `uploaded_bytes` and each worker’s `sync` mode.
 
 ```sh
 burst pool create build --ssh buildbox -w 2    # or --local
