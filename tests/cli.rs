@@ -541,3 +541,80 @@ fn replay_is_explicit_and_resumes_never_run_tasks() {
     assert_eq!(resumed["completed"], 3);
     assert_eq!(resumed["reused"], 0);
 }
+
+#[test]
+fn detached_runs_have_a_single_owner_and_can_be_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    let run = report(
+        burst(p)
+            .args([
+                "map",
+                "--detach",
+                "--empty",
+                "--resumable",
+                "--",
+                "sleep",
+                "20",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let id = run["id"].as_str().unwrap();
+    assert_eq!(run["state"], "running");
+    let resume = burst(p).args(["resume", id]).output().unwrap();
+    assert!(!resume.status.success());
+    assert!(String::from_utf8_lossy(&resume.stderr).contains("already active"));
+    let waiting = report(
+        burst(p)
+            .args(["wait", id, "--timeout", "0"])
+            .output()
+            .unwrap(),
+        124,
+    );
+    assert_eq!(waiting["state"], "running");
+    report(burst(p).args(["stop", id]).output().unwrap(), 0);
+    let stopped = report(
+        burst(p)
+            .args(["wait", id, "--timeout", "5"])
+            .output()
+            .unwrap(),
+        130,
+    );
+    assert_eq!(stopped["state"], "cancelled");
+}
+
+#[test]
+fn detached_runs_return_errors_and_never_require_command_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    let bad = burst(p)
+        .args(["map", "--detach", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("Git working tree"));
+    let run = report(
+        burst(p)
+            .args([
+                "run",
+                "--detach",
+                "--",
+                "sh",
+                "-c",
+                "echo finished; exit 17",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let id = run["id"].as_str().unwrap();
+    let failed = report(burst(p).args(["wait", id]).output().unwrap(), 17);
+    let tasks = Path::new(failed["path"].as_str().unwrap());
+    assert!(!tasks.parent().unwrap().join("recipe.json").exists());
+    assert_eq!(
+        fs::read_to_string(tasks.join("0/stdout")).unwrap(),
+        "finished\n"
+    );
+}

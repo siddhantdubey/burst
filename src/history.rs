@@ -20,6 +20,8 @@ pub struct Summary {
     pub reused: usize,
     #[serde(default)]
     pub pass: usize,
+    #[serde(default)]
+    pub errors: Vec<String>,
     pub exit: Option<u8>,
     pub elapsed_ms: Option<u128>,
 }
@@ -75,6 +77,9 @@ pub fn show(path: &Path, json: bool) -> Result<()> {
             summary.jobs,
             failed.len()
         );
+        for error in summary.errors {
+            eprintln!("{error}");
+        }
         if let Some(index) = failed.first() {
             eprintln!("inspect with: burst logs {} {index}", summary.id)
         }

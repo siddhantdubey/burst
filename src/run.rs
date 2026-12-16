@@ -172,6 +172,7 @@ pub fn execute(
         jobs,
         workers,
         resumable: job.resumable,
+        errors: Vec::new(),
         pass: 1,
         reused: 0,
         exit: None,
@@ -188,7 +189,8 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
     let dir = store::run_dir(home, id)?;
     let lock = fs::File::open(dir.join("active"))?;
     ensure!(lock.try_lock().is_ok(), "run {id} is already active");
-    let (recipe, snapshot) = Recipe::load(&dir)?;
+    let (mut recipe, snapshot) = Recipe::load(&dir)?;
+    recipe.job.detach = false;
     let mut summary: Summary = store::read(&dir.join("run.json"))?;
     let pending = (0..summary.jobs)
         .filter(|i| !recovery::reusable(&dir.join("tasks").join(i.to_string())))
@@ -201,6 +203,7 @@ pub fn resume(home: &Path, id: &str, json: bool) -> Result<u8> {
         fs::remove_file(dir.join("stop"))?;
     }
     summary.pass += 1;
+    summary.errors.clear();
     summary.exit = None;
     summary.elapsed_ms = None;
     summary.reused = summary.jobs - pending.len();
@@ -227,6 +230,11 @@ fn drive(
         summary.reused
     );
     let job = &recipe.job;
+    if job.detach {
+        use std::io::Write;
+        println!("{}", summary.id);
+        std::io::stdout().flush()?;
+    }
     let batch = Batch {
         job,
         run: dir,
@@ -236,7 +244,7 @@ fn drive(
         next: AtomicUsize::new(0),
         halted: AtomicBool::new(false),
         map: recipe.map,
-        stream: !recipe.map && !json,
+        stream: !recipe.map && !json && !job.detach,
     };
 
     let mut exit = 0;
@@ -257,6 +265,7 @@ fn drive(
         }
         for handle in threads {
             let code = handle.join().unwrap().unwrap_or_else(|e| {
+                summary.errors.push(format!("{e:#}"));
                 eprintln!("burst: {e:#}");
                 1
             });
@@ -271,7 +280,7 @@ fn drive(
     summary.exit = Some(exit);
     summary.elapsed_ms = Some(start.elapsed().as_millis());
     summary.save(dir)?;
-    if json || recipe.map {
+    if !job.detach && (json || recipe.map) {
         show(dir, json)?
     }
     Ok(exit)

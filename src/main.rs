@@ -1,3 +1,4 @@
+mod background;
 mod history;
 mod process;
 mod recovery;
@@ -16,6 +17,8 @@ use std::{num::NonZeroUsize, process::ExitCode};
 struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable results on stdout")]
     json: bool,
+    #[arg(long, hide = true)]
+    driver: bool,
     #[command(subcommand)]
     command: Action,
 }
@@ -52,6 +55,13 @@ enum Action {
         #[arg(long, default_value_t = 16384, help = "Maximum bytes per stream")]
         bytes: u64,
     },
+    /// Wait for the run and return its exit code
+    Wait {
+        id: String,
+        /// Stop waiting after this many seconds without stopping the run
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
     /// Request cancellation of a running batch
     Stop { id: String },
     /// Print the directory containing per-task outputs
@@ -80,6 +90,9 @@ struct Job {
     /// Seconds allowed per task
     #[arg(long, default_value="900", value_parser=clap::value_parser!(u32).range(1..=86400))]
     timeout: u32,
+    /// Return a run ID and keep working in the background
+    #[arg(long)]
+    detach: bool,
     /// Keep argv and a private snapshot for replay. Always run isolated.
     #[arg(long)]
     resumable: bool,
@@ -117,7 +130,14 @@ fn main() -> ExitCode {
 fn dispatch(cli: Cli) -> Result<u8> {
     use Action::*;
     let home = store::home()?;
+    if matches!(&cli.command, Run(job) | Map{job, ..} if job.detach) {
+        if !cli.driver {
+            return background::spawn(&home, cli.json);
+        }
+        nix::unistd::setsid()?;
+    }
     match cli.command {
+        Wait { id, timeout } => background::wait(&home, &id, timeout, cli.json),
         Files { untracked } => {
             workspace::list(&home, untracked, cli.json)?;
             Ok(0)
