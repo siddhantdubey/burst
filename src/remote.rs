@@ -132,7 +132,7 @@ impl Remote {
         Ok(())
     }
 
-    pub fn task(&self, task: &crate::run::Task) -> Result<u8> {
+    pub fn task(&self, task: &crate::task::Task) -> Result<u8> {
         let args = task
             .args
             .iter()
@@ -140,17 +140,18 @@ impl Remote {
             .collect::<Vec<_>>()
             .join(" ");
         let index = task.index;
+        let attempt = task.attempt;
         let timeout = task.timeout;
         let script = format!(
             "set -eu
 cd {root}
-mkdir work-{index} out-{index}
-export BURST_INDEX={index} BURST_OUT=\"$PWD/out-{index}\"
-if test -f source.tar; then tar -xf source.tar -C work-{index}; fi
+mkdir work-{index}-{attempt} out-{index}-{attempt}
+export BURST_INDEX={index} BURST_ATTEMPT={attempt} BURST_OUT=\"$PWD/out-{index}-{attempt}\"
+if test -f source.tar; then tar -xf source.tar -C work-{index}-{attempt}; fi
 code=0
-(cd work-{index} && timeout -k 3 {timeout} {args}) || code=$?
-tar -cf result-{index}.tar -C out-{index} .
-rm -rf work-{index} out-{index}
+(cd work-{index}-{attempt} && timeout -k 3 {timeout} {args}) || code=$?
+tar -cf result-{index}-{attempt}.tar -C out-{index}-{attempt} .
+rm -rf work-{index}-{attempt} out-{index}-{attempt}
 exit \"$code\"",
             root = self.root
         );
@@ -165,7 +166,7 @@ exit \"$code\"",
         if process::cancelled(task.run) {
             return Ok(130);
         }
-        let file = format!("result-{index}.tar");
+        let file = format!("result-{index}-{attempt}.tar");
         let archive = task.dir.join(&file);
         checked(self.scp().arg(self.path(&file)).arg(&archive))
             .with_context(|| format!("fetching results from {} after exit {code}", self.host))?;

@@ -280,3 +280,108 @@ fn logs_are_bounded_and_status_identifies_failed_tasks() {
             .success()
     );
 }
+
+#[test]
+fn canary_blocks_the_rest_after_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let run = report(
+        burst(root.path())
+            .args([
+                "map",
+                "--empty",
+                "-w",
+                "4",
+                "-j",
+                "25",
+                "--canary",
+                "--retries",
+                "2",
+                "--",
+                "sh",
+                "-c",
+                "exit 9",
+            ])
+            .output()
+            .unwrap(),
+        9,
+    );
+    assert_eq!(run["completed"], 1);
+    assert_eq!(run["failed_indices"], serde_json::json!([0]));
+    assert!(
+        !Path::new(run["path"].as_str().unwrap())
+            .parent()
+            .unwrap()
+            .join("attempts")
+            .exists()
+    );
+}
+
+#[test]
+fn retries_keep_evidence_in_fresh_workspaces() {
+    let root = tempfile::tempdir().unwrap();
+    let run = report(
+        burst(root.path())
+            .args([
+                "map",
+                "--empty",
+                "-w",
+                "2",
+                "-j",
+                "3",
+                "--canary",
+                "--retries",
+                "1",
+                "--",
+                "sh",
+                "-ec",
+                r#"test ! -e dirty; touch dirty; echo "$BURST_ATTEMPT" > "$BURST_OUT/value"
+    if test "$BURST_ATTEMPT" = 1; then exit 75; fi"#,
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(run["completed"], 3);
+    let tasks = Path::new(run["path"].as_str().unwrap());
+    for i in 0..3 {
+        assert_eq!(
+            fs::read_to_string(tasks.join(format!("{i}/out/value"))).unwrap(),
+            "2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                tasks
+                    .parent()
+                    .unwrap()
+                    .join(format!("attempts/{i}/1/out/value"))
+            )
+            .unwrap(),
+            "1\n"
+        );
+    }
+}
+
+#[test]
+fn fail_fast_leaves_pending_tasks_unstarted() {
+    let root = tempfile::tempdir().unwrap();
+    let run = report(
+        burst(root.path())
+            .args([
+                "map",
+                "--empty",
+                "-w",
+                "1",
+                "-j",
+                "8",
+                "--fail-fast",
+                "--",
+                "sh",
+                "-c",
+                "test {i} -lt 2",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(run["completed"], 3);
+}

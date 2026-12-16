@@ -55,3 +55,10 @@ pub fn write(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
 pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     write(path, serde_json::to_vec(value)?)
 }
+
+pub fn private_temp() -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?)
+}

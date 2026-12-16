@@ -3,60 +3,20 @@ use crate::{
     history::{Summary, show},
     process,
     remote::{self, Remote},
-    store, workspace,
+    store,
+    task::Task,
+    workspace,
 };
 use anyhow::{Result, ensure};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::mpsc::Sender,
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-fn private_temp() -> Result<tempfile::TempDir> {
-    Ok(tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?)
-}
-
-pub struct Task<'a> {
-    pub index: usize,
-    pub args: Vec<String>,
-    pub run: &'a Path,
-    pub dir: &'a Path,
-    pub timeout: u64,
-    pub stream: bool,
-}
-
-impl Task<'_> {
-    fn local(&self, isolated: bool, archive: Option<&Path>) -> Result<u8> {
-        let mut cmd = Command::new(&self.args[0]);
-        cmd.args(&self.args[1..])
-            .env("BURST_INDEX", self.index.to_string())
-            .env("BURST_OUT", self.dir.join("out"));
-        let work = if isolated {
-            Some(private_temp()?)
-        } else {
-            None
-        };
-        if let Some(work) = &work {
-            if let Some(file) = archive {
-                workspace::unpack(file, work.path())?;
-            }
-            cmd.current_dir(work.path());
-        }
-        process::task(
-            &mut cmd,
-            self.run,
-            self.dir,
-            Duration::from_secs(self.timeout),
-            self.stream,
-        )
-    }
-}
 
 struct Batch<'a> {
     job: &'a Job,
@@ -64,46 +24,48 @@ struct Batch<'a> {
     archive: Option<PathBuf>,
     jobs: usize,
     next: AtomicUsize,
+    halted: AtomicBool,
     map: bool,
     stream: bool,
 }
 
 impl Batch<'_> {
-    fn worker(&self, n: usize) -> Result<u8> {
+    fn worker(&self, n: usize, gate: Option<Sender<()>>) -> Result<u8> {
         if process::cancelled(self.run) {
             return Ok(130);
         }
         let mut remote = if self.job.boat || !self.job.ssh.is_empty() {
             let ttl = (self.job.timeout as u64 + 90)
                 .saturating_mul(self.jobs as u64)
+                .saturating_mul(1 + u64::from(self.job.retries))
                 .saturating_add(300)
                 .min(86400);
             Some(Remote::start(self.job, n, self.run, ttl)?)
         } else {
             None
         };
-        let result = self.tasks(remote.as_mut());
+        let result = self.tasks(remote.as_mut(), gate);
         if let Some(remote) = remote {
             remote.finish(self.run, n)?;
         }
         result
     }
 
-    fn tasks(&self, mut remote: Option<&mut Remote>) -> Result<u8> {
+    fn tasks(&self, mut remote: Option<&mut Remote>, mut gate: Option<Sender<()>>) -> Result<u8> {
         if let Some(remote) = &mut remote {
             remote.prepare(self.archive.as_deref())?
         }
         let mut exit = 0;
         loop {
             let index = self.next.fetch_add(1, Ordering::Relaxed);
-            if index >= self.jobs {
+            if index >= self.jobs || self.halted.load(Ordering::Acquire) {
                 break;
             }
             if process::cancelled(self.run) {
                 return Ok(130);
             }
             let dir = self.run.join("tasks").join(index.to_string());
-            fs::create_dir_all(dir.join("out"))?;
+
             let args = self
                 .job
                 .command
@@ -116,7 +78,8 @@ impl Batch<'_> {
                     }
                 })
                 .collect();
-            let task = Task {
+            let mut task = Task {
+                attempt: 1,
                 index,
                 dir: &dir,
                 run: self.run,
@@ -124,15 +87,21 @@ impl Batch<'_> {
                 timeout: self.job.timeout.into(),
                 stream: self.stream,
             };
-            let result = match &remote {
-                Some(r) => r.task(&task),
-                None => task.local(self.map || self.job.empty, self.archive.as_deref()),
-            };
-            if let Err(e) = &result {
-                fs::write(dir.join("error"), format!("{e:#}"))?
+            let result = task.execute(
+                self.job,
+                self.map || self.job.empty,
+                self.archive.as_deref(),
+                remote.as_deref(),
+            );
+            if !matches!(result, Ok(0)) && (self.job.fail_fast || gate.is_some()) {
+                self.halted.store(true, Ordering::Release);
             }
-            store::write(&dir.join("exit"), result.as_ref().unwrap_or(&1).to_string())?;
             let code = result?;
+            if code == 0
+                && let Some(tx) = gate.take()
+            {
+                tx.send(())?;
+            }
             if code != 0 {
                 eprintln!("task {index} exited {code}: {}", dir.display());
                 if exit == 0 {
@@ -164,7 +133,7 @@ pub fn execute(
     };
     ctrlc::set_handler(|| process::INTERRUPTED.store(true, Ordering::Relaxed))?;
     let start = Instant::now();
-    let temp = private_temp()?;
+    let temp = store::private_temp()?;
     let archive = if !job.empty && (map.is_some() || backend != "local") {
         Some(workspace::snapshot(temp.path(), job.untracked)?)
     } else {
@@ -200,6 +169,7 @@ pub fn execute(
         archive,
         jobs,
         next: AtomicUsize::new(0),
+        halted: AtomicBool::new(false),
         map: map.is_some(),
         stream: map.is_none() && !json,
     };
@@ -207,9 +177,19 @@ pub fn execute(
     let mut exit = 0;
     let batch = &batch;
     thread::scope(|scope| {
-        let threads = (0..workers)
-            .map(|n| scope.spawn(move || batch.worker(n)))
-            .collect::<Vec<_>>();
+        let mut threads = Vec::with_capacity(workers);
+        let mut first = 0;
+        if job.canary {
+            let (tx, rx) = std::sync::mpsc::channel();
+            threads.push(scope.spawn(move || batch.worker(0, Some(tx))));
+            first = if rx.recv().is_ok() { 1 } else { workers };
+        }
+        for n in first..workers {
+            if batch.next.load(Ordering::Relaxed) >= jobs {
+                break;
+            }
+            threads.push(scope.spawn(move || batch.worker(n, None)));
+        }
         for handle in threads {
             let code = handle.join().unwrap().unwrap_or_else(|e| {
                 eprintln!("burst: {e:#}");

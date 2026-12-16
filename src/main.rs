@@ -3,6 +3,7 @@ mod process;
 mod remote;
 mod run;
 mod store;
+mod task;
 mod workspace;
 
 use anyhow::{Result, ensure};
@@ -69,6 +70,21 @@ struct Job {
     /// Seconds allowed per task
     #[arg(long, default_value="900", value_parser=clap::value_parser!(u32).range(1..=86400))]
     timeout: u32,
+    /// Run the first task successfully before starting more workers
+    #[arg(long)]
+    canary: bool,
+    /// Stop scheduling new tasks on the first permanent failure
+    #[arg(long)]
+    fail_fast: bool,
+    /// Extra attempts for idempotent tasks, off by default
+    #[arg(long, default_value_t=0, value_parser=clap::value_parser!(u8).range(0..=10))]
+    retries: u8,
+    /// Retry only these exit codes (75 means temporary failure)
+    #[arg(long, value_delimiter=',', default_value="75", value_parser=clap::value_parser!(u8).range(1..))]
+    retry_on: Vec<u8>,
+    /// Also retry remote execution or transfer errors. The command may already have run.
+    #[arg(long, requires = "retries")]
+    retry_transport: bool,
     /// Program and arguments. Map replaces {i} with the zero-based index.
     #[arg(required = true, last = true)]
     command: Vec<String>,
