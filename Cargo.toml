@@ -1,0 +1,24 @@
+[package]
+name = "burst-cli"
+version = "0.1.0"
+edition = "2024"
+license = "Unlicense"
+description = "Run a command across local, SSH or Boat workers"
+repository = "https://github.com/siddhantdubey/burst"
+
+[[bin]]
+name = "burst"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
+nix = { version = "0.32", features = ["signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+tempfile = "3"
+
+[profile.release]
+strip = true

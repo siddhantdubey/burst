@@ -1,0 +1,96 @@
+mod history;
+mod process;
+mod remote;
+mod run;
+mod workspace;
+
+use anyhow::{Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use std::{num::NonZeroUsize, process::ExitCode};
+
+#[derive(Parser)]
+#[command(version, about = "Run commands on local, SSH or Boat workers")]
+struct Cli {
+    #[arg(long, global = true, help = "Emit machine-readable results on stdout")]
+    json: bool,
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Execute one command
+    Run(Job),
+    /// Run indexed tasks in isolated working directories
+    Map {
+        #[arg(short, long, help = "Task count (defaults to worker count)")]
+        jobs: Option<NonZeroUsize>,
+        #[arg(short, long, default_value = "2", help = "Maximum concurrent workers")]
+        workers: NonZeroUsize,
+        #[command(flatten)]
+        job: Job,
+    },
+    /// Show this user's recent runs, or details for one run
+    Status { id: Option<String> },
+    /// Request cancellation of a running batch
+    Stop { id: String },
+    /// Print the directory containing per-task outputs
+    Collect { id: String },
+    /// Show reported Boat usage for a run
+    Costs { id: String },
+}
+
+#[derive(Args)]
+struct Job {
+    /// Run on an SSH host (repeat to assign workers round-robin)
+    #[arg(long, conflicts_with = "boat")]
+    ssh: Vec<String>,
+    /// Provision temporary Boat sandboxes
+    #[arg(long)]
+    boat: bool,
+    /// Start Boat workers from a saved snapshot
+    #[arg(long, requires = "boat")]
+    from: Option<String>,
+    /// Include untracked, non-ignored files in snapshots
+    #[arg(long, conflicts_with = "empty")]
+    untracked: bool,
+    /// Start with an empty workspace, without Git or uploads
+    #[arg(long)]
+    empty: bool,
+    /// Seconds allowed per task
+    #[arg(long, default_value="900", value_parser=clap::value_parser!(u32).range(1..=86400))]
+    timeout: u32,
+    /// Program and arguments. Map replaces {i} with the zero-based index.
+    #[arg(required = true, last = true)]
+    command: Vec<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("burst: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<u8> {
+    use Action::*;
+    let home = history::home()?;
+    match cli.command {
+        Run(job) => run::execute(&home, job, None, 1, cli.json),
+        Map { jobs, workers, job } => {
+            let count = jobs.unwrap_or(workers).get();
+            ensure!(count <= 1_000_000, "maximum 1,000,000 tasks");
+            let workers = workers.get().min(count);
+            ensure!(workers <= 256, "maximum 256 workers");
+            run::execute(&home, job, Some(count), workers, cli.json)
+        }
+        cmd => {
+            history::inspect(&home, cmd, cli.json)?;
+            Ok(0)
+        }
+    }
+}

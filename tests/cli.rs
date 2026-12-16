@@ -1,0 +1,241 @@
+use serde_json::Value;
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+fn burst(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_burst"));
+    cmd.current_dir(root)
+        .env("BURST_HOME", root.join(".state"))
+        .arg("--json");
+    cmd
+}
+
+fn report(output: Output, code: i32) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn repo() -> TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    fs::write(p.join("input file"), "original").unwrap();
+    fs::write(p.join(".gitignore"), ".state/\nignored\n").unwrap();
+    for args in [vec!["init", "-q"], vec!["add", "."]] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(p.join("input file"), "modified").unwrap();
+    fs::write(p.join("extra"), "extra").unwrap();
+    fs::write(p.join("ignored"), "ignored").unwrap();
+    root
+}
+
+#[test]
+fn run_preserves_argv_logs_and_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let literal = "space ' \" $(echo x) {i}";
+    let run = report(
+        burst(dir.path())
+            .args([
+                "run",
+                "--",
+                "sh",
+                "-c",
+                "echo \"$1\"; echo trouble >&2; exit 7",
+                "sh",
+                literal,
+            ])
+            .output()
+            .unwrap(),
+        7,
+    );
+    let path = PathBuf::from(run["path"].as_str().unwrap()).join("0");
+    assert_eq!(
+        fs::read_to_string(path.join("stdout")).unwrap(),
+        format!("{literal}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("stderr")).unwrap(),
+        "trouble\n"
+    );
+}
+
+#[test]
+fn map_isolates_dirty_files_and_collects_even_on_failure() {
+    let root = repo();
+    let run = report(
+        burst(root.path())
+            .args([
+                "map",
+                "-j",
+                "5",
+                "-w",
+                "2",
+                "--",
+                "sh",
+                "-ec",
+                r#"test ! -e extra && test ! -e ignored || exit 10
+           test "$BURST_INDEX" = "{i}"
+           mv "input file" "$BURST_OUT/result"
+           if test {i} = 1; then exit 9; fi"#,
+            ])
+            .output()
+            .unwrap(),
+        9,
+    );
+    assert_eq!(run["completed"], 5);
+    assert_eq!(run["failed"], 1);
+    let id = run["id"].as_str().unwrap();
+    let outputs = report(
+        burst(root.path()).args(["collect", id]).output().unwrap(),
+        0,
+    );
+    assert_eq!(outputs["path"], run["path"]);
+    for i in 0..5 {
+        let file = Path::new(run["path"].as_str().unwrap()).join(format!("{i}/out/result"));
+        assert_eq!(fs::read_to_string(file).unwrap(), "modified");
+    }
+    assert!(root.path().join("input file").exists());
+    report(
+        burst(root.path())
+            .args([
+                "map",
+                "--untracked",
+                "--",
+                "sh",
+                "-c",
+                "test -f extra && test ! -e ignored",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+}
+
+#[test]
+fn symlinks_are_never_uploaded() {
+    let root = repo();
+    symlink("extra", root.path().join("link")).unwrap();
+    let result = burst(root.path())
+        .args(["map", "--untracked", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("symlink"));
+}
+
+#[test]
+fn timeout_terminates_the_process_group() {
+    let root = tempfile::tempdir().unwrap();
+    report(
+        burst(root.path())
+            .args(["run", "--timeout", "1", "--", "sh", "-c", "sleep 30 & wait"])
+            .output()
+            .unwrap(),
+        124,
+    );
+}
+
+#[test]
+fn stop_prevents_pending_tasks_from_starting() {
+    let root = tempfile::tempdir().unwrap();
+    let child = burst(root.path())
+        .args(["map", "--empty", "-w", "1", "-j", "3", "--", "sleep", "20"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let id = loop {
+        let status = burst(root.path()).arg("status").output().unwrap();
+        if !status.stdout.is_empty() {
+            let run = report(status, 0);
+            if Path::new(run["path"].as_str().unwrap())
+                .join("0/stdout")
+                .exists()
+            {
+                break run["id"].as_str().unwrap().to_owned();
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    };
+    report(burst(root.path()).args(["stop", &id]).output().unwrap(), 0);
+    let run = report(child.wait_with_output().unwrap(), 130);
+    assert_eq!(run["completed"], 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn boat_reuses_workers_and_stops_after_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = repo();
+    let bin = root.path().join("boat");
+    fs::write(&bin, include_str!("fake-boat.sh")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        root.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let run = report(
+        burst(root.path())
+            .env("PATH", &path)
+            .args([
+                "map",
+                "--boat",
+                "--from",
+                "warm",
+                "-w",
+                "1",
+                "-j",
+                "2",
+                "--",
+                "sh",
+                "-c",
+                r#"echo "$1" > "$BURST_OUT/value"; cat "input file"; exit 4"#,
+                "sh",
+                "a'b {i}",
+            ])
+            .output()
+            .unwrap(),
+        4,
+    );
+    let tasks = Path::new(run["path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(tasks.join("1/out/value")).unwrap(),
+        "a'b 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tasks.join("0/stdout")).unwrap(),
+        "modified"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("calls")).unwrap(),
+        "new\nstop\n"
+    );
+    let costs = report(
+        burst(root.path())
+            .args(["costs", run["id"].as_str().unwrap()])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(costs["dollars"], 0.002);
+}
